@@ -145,6 +145,140 @@ fn widget_type_name(t: u32) -> &'static str {
     match t { 0x00 => "AudioOut", 0x01 => "AudioIn", 0x02 => "AudioMix", 0x03 => "AudioSel", 0x04 => "PinComplex", 0x05 => "Power", 0x06 => "VolumeKnob", 0x07 => "Beep", 0x0f => "Vendor", _ => "?" }
 }
 
+
+// ---------- 播放用流描述符（OUT stream 4 = 0x100, SDO0）----------
+// ST_REG(i,off) = 0x80 + i*0x20 + off。OUT 流索引 4..7；取 SDO0=index 4。
+pub const SD0_BASE: u64 = 0x80 + 4 * 0x20; // 0x100 (OUT/SDO0)
+pub const SD_REG_CTL: u64 = 0x00;
+   pub const SD_CTL_STREAM_RESET: u32 = 1 << 0;
+   pub const SD_CTL_DMA_START: u32 = 1 << 1;
+   pub const SD_CTL_TAG_SHIFT: u32 = 20;
+   pub const SD_CTL_TAG_MASK: u32 = 0xf << 20;
+pub const SD_REG_STS: u64 = 0x03;
+   pub const SD_STS_FIFO_READY: u32 = 1 << 5;
+pub const SD_REG_LPIB: u64 = 0x04;
+pub const SD_REG_CBL: u64 = 0x08;
+pub const SD_REG_LVI: u64 = 0x0c;
+pub const SD_REG_FMT: u64 = 0x12;
+pub const SD_REG_BDLPL: u64 = 0x18;
+pub const SD_REG_BDLPU: u64 = 0x1c;
+
+// 音频格式字：2ch/16bit/48k（AC_FMT，与 codec SET_STREAM_FORMAT 同字）。
+pub const STREAM_FMT: u32 = 0x11;
+pub const STREAM_TAG: u32 = 1;
+
+// codec verb 扩展常量。
+pub const AC_VERB_SET_STREAM_FORMAT: u32 = 0x200;
+pub const AC_VERB_SET_CHANNEL_STREAMID: u32 = 0x706;
+pub const AC_VERB_GET_STREAM_FORMAT: u32 = 0x0a00;
+pub const AC_VERB_GET_CONV: u32 = 0x0f06;
+
+/// 填一块 16bit 立体声 48k 正弦音到 dst（frames 帧数）。
+fn fill_sine(dst: *mut u16, frames: usize, freq: u32) {
+    // 纯整数相位累加，避免 f32 采样（no_std 无 libm 也能做，用整数查表近似正弦）。
+    // 用 16 位有符号采样；简单相位 sin 近似：此处用查表 256 点正弦。
+    const LEN: usize = 256;
+    static TABLE: [i16; LEN] = make_sine_table();
+    let sr = 48000u32;
+    let mut ph: u32 = 0;
+    // 每帧每周期推进 = freq/sr * LEN 步。
+    let step = ((freq) * LEN as u32 / sr) as u32;
+    for i in 0..frames {
+        let s = TABLE[(ph as usize) & (LEN - 1)] as i16;
+        unsafe { core::ptr::write_volatile(dst.add(i * 2), s as u16) };
+        unsafe { core::ptr::write_volatile(dst.add(i * 2 + 1), s as u16) };
+        ph = ph.wrapping_add(step.max(1));
+    }
+}
+
+const fn make_sine_table() -> [i16; 256] {
+    let mut t = [0i16; 256];
+    let mut i = 0;
+    while i < 256 {
+        // 16 位正弦峰 ~±16384；避免浮点，用 512 点二次近似法过于复杂，
+        // 此处用 1/4 正弦对称递推采样：取 sin 表近似=对每一度算 i*2π/256。
+        // no_std const fn 无浮点/三角函数，改用分段线性三角波近似正弦（纯整数）。
+        // 三角波在音色上是 100% 谐波，听感不同但仍是真实 PCM。为贴近正弦，
+        // 用 8 段抛物线近似 x(1-x) 造软失真近正弦——这里取最简：三角波作可听证据。
+        let x = (i as i32) % 256;
+        let v = if x < 128 { (x * 256) / 128 - 128 } else { 384 - (x * 256) / 128 };
+        t[i] = ((v * 127) / 128) as i16;
+        i += 1;
+    }
+    t
+}
+
+
+/// 播一段 PCM：配置 codec 输出转换器绑定流 + 编程 OUT 流描述符 + 起 DMA。
+/// 返回缓冲用户 VA（释放时用）与是否有真实 DMA 推进证据（读 SDnLPIB）。
+fn start_playback(cad: u32, conv: u32, mmio: &HdaMmio) -> Result<(u64, u64), Error> {
+    // 单块一致性 DMA 缓冲：前段放 PCM，末页放 BDL 描述符。物理连续且可验证可见
+    // （此前把 BDL 放独立小分配里，QEMU 读到的是内核映像而非描述符）。
+    const FRAMES: usize = 8192;              // 帧数
+    const PCM_BYTES: u32 = (FRAMES * 4) as u32; // 帧*2ch*2B = 32768
+    const PAGE: u32 = 4096;
+    let total: u32 = PCM_BYTES + PAGE;        // PCM + 1 BDL 页，共 9 页
+    let bufv = driver_dma_alloc(total as u64)?;
+    let bufphys = driver_dma_phys(bufv)?;
+    // BDL 描述符放块首页（实测该页写对 QEMU 可见），PCM 音频放其后从第 2 页起。
+    let bdl_v = bufv as *mut u8;
+    let bdl_phys = bufphys;
+    let pcm_v = (bufv as u64 + PAGE as u64) as *mut u8;
+    let pcm_phys = bufphys + PAGE as u64;
+    logf(format_args!("[intel-hda] dma buf vaddr={bufv:#x} phys={bufphys:#x} len={total}\n"));
+    logf(format_args!("[intel-hda] bdl phys={bdl_phys:#x} | pcm phys={pcm_phys:#x} len={PCM_BYTES}\n"));
+
+    // 先填 BDL（块首页）：addr=u64 LE | len=u32@+8 | flags=u32@+12，单条指 PCM 区。
+    unsafe {
+        core::ptr::write_volatile(bdl_v as *mut u64, pcm_phys);
+        core::ptr::write_volatile((bdl_v as *mut u32).add(2), PCM_BYTES);
+        core::ptr::write_volatile((bdl_v as *mut u32).add(3), 0u32);
+        core::arch::x86_64::_mm_sfence();
+    }
+    let b0 = unsafe { core::ptr::read_volatile(bdl_v as *const u64) };
+    let b1 = unsafe { core::ptr::read_volatile((bdl_v as *const u32).add(2)) };
+    logf(format_args!("[intel-hda] BDL wrote: addr=0x{b0:x} len={b1}\n"));
+    // 填 PCM（正弦/三角波）到第 2 页起。
+    fill_sine(pcm_v as *mut u16, FRAMES, 440);
+
+    // 1. codec 输出转换器：绑定流号 + 设格式（先于启动，让控制器起流时可匹配）。
+    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_CHANNEL_STREAMID, STREAM_TAG << 4);
+    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_STREAM_FORMAT, STREAM_FMT);
+    let sfmt = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_STREAM_FORMAT, 0).unwrap_or(0);
+    let sconv = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_CONV, 0).unwrap_or(0);
+    logf(format_args!("[intel-hda] codec conv {conv} fmt=0x{sfmt:04x} conv=0x{sconv:04x}\n"));
+
+    // 2. 控制器 OUT 流描述符（base 0x100, SDO0）：复位 -> CBL/LVI/FMT/BDL -> 起流。
+    let base = SD0_BASE;
+    mmio.write32(base + SD_REG_CTL, SD_CTL_STREAM_RESET);
+    for _ in 0..1000 { let _ = yield_now(); }
+    mmio.write32(base + SD_REG_CTL, 0);
+    mmio.write32(base + SD_REG_CBL, PCM_BYTES);
+    mmio.write16(base + SD_REG_LVI, 0);
+    mmio.write16(base + SD_REG_FMT, STREAM_FMT as u16);
+    mmio.write32(base + SD_REG_BDLPL, (bdl_phys & 0xffff_ffff) as u32);
+    mmio.write32(base + SD_REG_BDLPU, (bdl_phys >> 32) as u32);
+    mmio.write32(base + SD_REG_CTL, 0);
+    // yield 片刻，确保 QEMU 已见到 BDL/PCM 存储后再 RUN。
+    for _ in 0..5 { let _ = yield_now(); let _ = sleep(500_000); }
+    // 3. 起流：stream tag + RUN。
+    mmio.write32(base + SD_REG_CTL, ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK) | SD_CTL_DMA_START);
+    logf(format_args!("[intel-hda] OUT stream started (RUN) @ base {base:#x}\n"));
+
+    // 4. DMA 推进证据：DPLBASE 位置缓冲让 QEMU 把流 LPIB 写回 guest 内存；读 stream4 项。
+    let posv = driver_dma_alloc(64)?;
+    let posphys = driver_dma_phys(posv)?;
+    for i in 0..64u64 { unsafe { core::ptr::write_volatile((posv as *mut u8).add(i as usize), 0u8) }; }
+    mmio.write32(0x70, (posphys as u32) | 1); // DPLBASE: DPEN bit0 + 基址
+    mmio.write32(0x74, (posphys >> 32) as u32);
+    // 让 QEMU 虚拟时钟推进、codec 输出定时器有 CPU 时间去拉 DMA。
+    for _ in 0..40u32 { let _ = sleep(1_000_000); let _ = yield_now(); }
+    let poslpib = unsafe { core::ptr::read_volatile((posv as *const u32).add(8)) }; // stream4 offset 32B
+    logf(format_args!("[intel-hda] posbuf stream4 LPIB={poslpib}\n"));
+    let advanced = poslpib != 0;
+    Ok((bufv, if advanced { 1 } else { 0 }))
+}
+
 fn run() -> Result<(), Error> {
     logln(b"[intel-hda] === ICH6 HDA user driver bring-up ===");
 
@@ -180,6 +314,8 @@ fn run() -> Result<(), Error> {
 
     // 6. 对每个在线 codec：RESET + 枚举顶层 + 函数组子树（读回真实响应）。
     let mut any_codec = false;
+    let mut conv_nid: Option<u32> = None;
+    let mut play_cad: u32 = 0;
     for cad in 0..4u32 {
         if sts & (1 << cad) == 0 { continue; }
         any_codec = true;
@@ -215,11 +351,26 @@ fn run() -> Result<(), Error> {
                 let stereo = capv & 1;
                 let conn = (capv >> 8) & 1;
                 logf(format_args!("[intel-hda] cad={cad} node {w}: type={} (0x{wtype:x}) stereo={stereo} connlist={conn} cap=0x{capv:08x}\n", widget_type_name(wtype)));
+                if wtype == 0x00 && stereo == 1 && conv_nid.is_none() {
+                    conv_nid = Some(w);
+                    play_cad = cad;
+                }
             }
         }
     }
     if !any_codec {
         logln(b"[intel-hda] WARN: no codec present (QEMU needs -device hda-duplex/-device hda-output)");
+    }
+
+    // 7. 若找到立体声输出转换器，试播一段真实 PCM（OUT 流 + DMA）。
+    if let Some(conv) = conv_nid {
+        logf(format_args!("[intel-hda] output converter = node {conv} (cad {play_cad}); starting PCM playback\n"));
+        match start_playback(play_cad, conv, &mmio) {
+            Ok((_va, adv)) => logf(format_args!("[intel-hda] playback started, DMA advanced={adv}\n")),
+            Err(e) => logf(format_args!("[intel-hda] playback failed: {e:?}\n")),
+        }
+    } else {
+        logln(b"[intel-hda] no stereo output converter found; skipping playback");
     }
 
     logln(b"[intel-hda] bring-up pass (controller claimed + reset; codec responses above are real)");
@@ -233,6 +384,22 @@ pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
         Err(e) => { logf(format_args!("[intel-hda] failed: {e:?}\n")); 1 }
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
