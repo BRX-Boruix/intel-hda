@@ -39,6 +39,15 @@ pub const AC_VERB_SET_CODEC_RESET: u32 = 0x7ff;
 pub const AC_PAR_VENDOR_ID: u32 = 0x00;
 pub const AC_PAR_NODE_COUNT: u32 = 0x04;
 pub const AC_PAR_FUNCTION_TYPE: u32 = 0x05;
+pub const AC_PAR_NODE_COUNT2: u32 = 0x04;
+pub const AC_PAR_AUDIO_WIDGET_CAP: u32 = 0x09;
+pub const AC_PAR_STREAM: u32 = 0x0b;
+pub const AC_PAR_PCM: u32 = 0x0a;
+pub const AC_PAR_CONNLIST_LEN: u32 = 0x0e;
+// 连接列表读多字（AC_VERB_GET_CONNECT_LIST，每次回 8 个连接 + 尾字含长度）。
+pub const AC_VERB_GET_CONNECT_LIST: u32 = 0x0f02;
+pub const AC_PAR_PIN_CAP: u32 = 0x0c;
+pub const AC_PAR_AMP_OUT_CAP: u32 = 0x12;
 
 // MMIO 访问：窗口映射为不可缓存 device_memory，须 volatile。
 #[derive(Clone, Copy)]
@@ -131,6 +140,11 @@ fn gcap_summary(gcap: u16) -> alloc::string::String {
     alloc::format!("OSS={oss} ISS={iss} BSS={bss} SDO={nsdo}")
 }
 
+/// 解码 AC_WCAP_TYPE -> 简短名。
+fn widget_type_name(t: u32) -> &'static str {
+    match t { 0x00 => "AudioOut", 0x01 => "AudioIn", 0x02 => "AudioMix", 0x03 => "AudioSel", 0x04 => "PinComplex", 0x05 => "Power", 0x06 => "VolumeKnob", 0x07 => "Beep", 0x0f => "Vendor", _ => "?" }
+}
+
 fn run() -> Result<(), Error> {
     logln(b"[intel-hda] === ICH6 HDA user driver bring-up ===");
 
@@ -164,27 +178,44 @@ fn run() -> Result<(), Error> {
     let sts = mmio.read16(REG_STATESTS).ok_or(Error::OutOfRange)?;
     logf(format_args!("[intel-hda] STATESTS={sts:#06x}\n"));
 
-    // 6. 对每个在线 codec 发 RESET + 读厂商/节点能力（经立即命令，读回真实响应）。
+    // 6. 对每个在线 codec：RESET + 枚举顶层 + 函数组子树（读回真实响应）。
     let mut any_codec = false;
     for cad in 0..4u32 {
         if sts & (1 << cad) == 0 { continue; }
         any_codec = true;
         logf(format_args!("[intel-hda] codec cad={cad} present\n"));
-        // codec RESET verb（发给根节点 NID 0）。
+        // codec RESET（发给根 NID 0）。
         let _ = codec_verb_ic(&mmio, cad, 0x00, AC_VERB_SET_CODEC_RESET, 0x00);
-        // 稍候，让 RESET 生效。
         let _ = sleep(5_000_000);
-        match codec_verb_ic(&mmio, cad, 0x00, AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID) {
-            Ok(v) => logf(format_args!("[intel-hda] cad={cad} VENDOR_ID=0x{v:08x}\n")),
-            Err(e) => logf(format_args!("[intel-hda] cad={cad} vendor read failed: {e:?}\n")),
-        }
-        match codec_verb_ic(&mmio, cad, 0x00, AC_VERB_PARAMETERS, AC_PAR_NODE_COUNT) {
-            Ok(n) => logf(format_args!("[intel-hda] cad={cad} NODE_COUNT=0x{n:08x}\n")),
-            Err(e) => logf(format_args!("[intel-hda] cad={cad} node read failed: {e:?}\n")),
-        }
-        match codec_verb_ic(&mmio, cad, 0x00, AC_VERB_PARAMETERS, AC_PAR_FUNCTION_TYPE) {
-            Ok(t) => logf(format_args!("[intel-hda] cad={cad} FUNCTION_TYPE=0x{t:08x}\n")),
-            Err(e) => logf(format_args!("[intel-hda] cad={cad} fgtype read failed: {e:?}\n")),
+        // 根节点：VENDOR_ID + 顶层 NODE_COUNT（= 函数组个数/起始）。
+        let vendor = codec_verb_ic(&mmio, cad, 0x00, AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID);
+        logf(format_args!("[intel-hda] cad={cad} VENDOR_ID=0x{:08x}\n", vendor.unwrap_or(0)));
+        // 顶层 NODE_COUNT：返回 (子节点数-1)<<16 | 起始节点。
+        let top = codec_verb_ic(&mmio, cad, 0x00, AC_VERB_PARAMETERS, AC_PAR_NODE_COUNT);
+        let topv = top.unwrap_or(0);
+        logf(format_args!("[intel-hda] cad={cad} root NODE_COUNT=0x{topv:08x}\n"));
+        // 每个顶层子节点当函数组处理：FUNCTION_TYPE + 其下 NODE_COUNT + 逐 widget 类型。
+        let fg_start = (topv & 0xff) as u32;
+        let fg_count = ((topv >> 16) & 0xff) as u32 + 1;
+        for fg in fg_start..fg_start + fg_count {
+            let ft = codec_verb_ic(&mmio, cad, fg, AC_VERB_PARAMETERS, AC_PAR_FUNCTION_TYPE);
+            logf(format_args!("[intel-hda] cad={cad} FG node {fg}: FUNCTION_TYPE=0x{:08x}\n", ft.unwrap_or(0)));
+            // 若为音频函数组（低字节 0x01），枚举其 widget 子树。
+            let fgtype = ft.unwrap_or(0) & 0xff;
+            if fgtype != 0x01 { continue; }
+            let wc = codec_verb_ic(&mmio, cad, fg, AC_VERB_PARAMETERS, AC_PAR_NODE_COUNT);
+            let wcv = wc.unwrap_or(0);
+            let wstart = (wcv & 0xff) as u32;
+            let wcount = ((wcv >> 16) & 0xff) as u32 + 1;
+            logf(format_args!("[intel-hda] cad={cad} audio FG {fg}: {wcount} widgets start at {wstart}\n"));
+            for w in wstart..wstart + wcount {
+                let cap = codec_verb_ic(&mmio, cad, w, AC_VERB_PARAMETERS, AC_PAR_AUDIO_WIDGET_CAP);
+                let capv = cap.unwrap_or(0);
+                let wtype = (capv >> 20) & 0x0f;
+                let stereo = capv & 1;
+                let conn = (capv >> 8) & 1;
+                logf(format_args!("[intel-hda] cad={cad} node {w}: type={} (0x{wtype:x}) stereo={stereo} connlist={conn} cap=0x{capv:08x}\n", widget_type_name(wtype)));
+            }
         }
     }
     if !any_codec {
@@ -202,4 +233,7 @@ pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
         Err(e) => { logf(format_args!("[intel-hda] failed: {e:?}\n")); 1 }
     }
 }
+
+
+
 
