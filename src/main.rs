@@ -259,8 +259,9 @@ fn start_playback(cad: u32, conv: u32, mmio: &HdaMmio) -> Result<(u64, u64), Err
     mmio.write32(base + SD_REG_BDLPL, (bdl_phys & 0xffff_ffff) as u32);
     mmio.write32(base + SD_REG_BDLPU, (bdl_phys >> 32) as u32);
     mmio.write32(base + SD_REG_CTL, 0);
-    // yield 片刻，确保 QEMU 已见到 BDL/PCM 存储后再 RUN。
-    for _ in 0..5 { let _ = yield_now(); let _ = sleep(500_000); }
+    // yield + 较长延时：让 QEMU 主循环彻底落盘 guest 对 DMA(PCD) 页的写后再 RUN，
+    // 排除 DMA 读一致性/时序问题（实测 parse 在写入已存在时仍读 0，疑 QEMU TCG 落盘滞后）。
+    for _ in 0..10 { let _ = yield_now(); let _ = sleep(1_000_000); }
     // 3. 起流：stream tag + RUN。
     mmio.write32(base + SD_REG_CTL, ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK) | SD_CTL_DMA_START);
     logf(format_args!("[intel-hda] OUT stream started (RUN) @ base {base:#x}\n"));
@@ -384,6 +385,8 @@ pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
         Err(e) => { logf(format_args!("[intel-hda] failed: {e:?}\n")); 1 }
     }
 }
+
+
 
 
 
