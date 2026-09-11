@@ -627,8 +627,10 @@ struct StreamState {
     db: intel_hda::DoubleBuffer,
     /// 每半块的 DMA 缓冲用户 VA（2 条）。
     buf_va: [u64; intel_hda::BDL_ENTRIES],
-    /// 每条描述符的物理地址（供改写 BDL 用，实际起流后不改）。
-    buf_phys: [u64; intel_hda::BDL_ENTRIES],
+    // 注：物理地址**不进** StreamState。BDL 在起流前已按物理地址编程完毕，
+    // 运行期轮转只需虚拟地址（CPU 侧填数据）。曾把 buf_phys 存进来，编译期
+    // 警告指出它**从未被读取**——那是无效状态，已删除。需要时由 buf_va 重新
+    // `driver_dma_phys` 取得，那才是单一事实源（S15）。
     /// 每块**真实**取到的字节数（补静音部分不计）。
     ///
     /// **为何必须逐块记账**：`commit(n)` 的 `n` 只能是"该块真实从 ring 取走的
@@ -971,7 +973,6 @@ fn start_streaming_playback(
     let mut st = StreamState {
         db: intel_hda::DoubleBuffer::new(STREAM_CHUNK_BYTES),
         buf_va,
-        buf_phys,
         chunk_filled: [0; intel_hda::BDL_ENTRIES],
         fetched_total: 0,
         committed_total: 0,
