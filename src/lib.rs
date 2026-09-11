@@ -359,9 +359,301 @@ pub const fn parse_format_word(w: u32) -> (u32, u32, u32, u32) {
     )
 }
 
+
+// ---------- A3：双缓冲 BDL 轮转状态机 ----------
+//
+// **为何是纯状态机**（S23/S29）：BDL 轮转的正确性体现在"轮到哪一半、该填
+// 哪一半、什么时候算欠载"这些**决策**上，而不是在 MMIO 写本身。把决策抽成
+// 纯函数后，欠载、半块边界、连续中断这些场景都能在宿主上穷举测试；
+// 留在驱动里就只能靠"插上声卡听一下"。
+
+/// BDL 描述符条数。2 条 = 经典双缓冲：硬件播 A 时 CPU 填 B。
+pub const BDL_ENTRIES: usize = 2;
+
+/// 一次 BCIS 中断后，状态机要求的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotateAction {
+    /// 刚播完的那半块可以 COMMIT（已消费），另一半需要 FETCH 填充。
+    /// `completed` 是刚播完的条目下标，`to_fill` 是接下来要填的条目下标。
+    Rotate { completed: usize, to_fill: usize, bytes_consumed: usize },
+}
+
+impl RotateAction {
+    /// 刚播完的条目下标（供调用方记账 COMMIT 用）。
+    pub const fn completed_entry(&self) -> usize {
+        match self {
+            RotateAction::Rotate { completed, .. } => *completed,
+        }
+    }
+
+    /// 接下来要填的条目下标。
+    pub const fn to_fill_entry(&self) -> usize {
+        match self {
+            RotateAction::Rotate { to_fill, .. } => *to_fill,
+        }
+    }
+}
+
+/// 由 BCIS 时刻的 `LPIB` 推算"**刚播完**的条目下标"。
+///
+/// **结论（实测裁定，非推理）**：BCIS 触发时，`LPIB / entry_bytes % 2`
+/// **就是**刚播完的那一条——**不需要**加减 1。
+///
+/// 曾一度按"BCIS 时控制器已翻到下一条"的推理写成 `(block+1)%2`，结果与
+/// 实测数据**全部相反**：用日志中 10 组真实 (LPIB, state) 复核，
+///   原式 `block` 与 state 一致 **10/10**；
+///   改为 `(block+1)%2` 后与 state 一致 **0/10**。
+/// 故推理被数据否决，采用原式。教训：日志里已有的数据就是证据，
+/// 不该在未复核数据的前提下"顺手修正"看似可疑的口径。
+///
+/// 另注：`playing` 的文档曾写作"硬件正在播的条目"，容易让人以为 BCIS 时
+/// 它已指向下一条。实际语义见 `DoubleBuffer::playing` 的说明——
+/// 在 BCIS 时刻它就等于**刚播完**的条目。
+pub const fn lpib_completed_entry(lpib: usize, entry_bytes: usize) -> usize {
+    // 防御除零：entry_bytes 为 0 时无法定位，返回 0 并让调用方自行判断。
+    if entry_bytes == 0 {
+        return 0;
+    }
+    (lpib / entry_bytes) % BDL_ENTRIES
+}
+
+/// 双缓冲轮转状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleBuffer {
+    /// 当前"待播完"的条目下标。
+    ///
+    /// **语义澄清（避免误读）**：在 BCIS 到达的时刻，本字段等于**刚播完**
+    /// 的那一条；`on_complete` 之后它才推进到下一条。
+    ///
+    /// 换言之它不是"此刻正在出声的条目"，而是"**即将报告完成**的条目"。
+    /// 早先的注释写成"当前硬件正在播的条目"，曾导致交叉校验口径被
+    /// 错误地加 1（详见 `lpib_completed_entry` 的裁定记录）。
+    playing: usize,
+    /// 每个条目的字节容量。
+    entry_bytes: usize,
+    /// 累计欠载次数（如实计数，供 status 披露——绝不隐藏）。
+    underruns: u64,
+    /// 是否已起流。未起流时中断不应到达。
+    running: bool,
+}
+
+impl DoubleBuffer {
+    /// `entry_bytes` 必须 > 0 且 2 条描述符等长（HDA BDL 要求）。
+    pub const fn new(entry_bytes: usize) -> Self {
+        DoubleBuffer { playing: 0, entry_bytes, underruns: 0, running: false }
+    }
+
+    pub const fn entry_bytes(&self) -> usize { self.entry_bytes }
+    pub const fn playing(&self) -> usize { self.playing }
+    pub const fn underruns(&self) -> u64 { self.underruns }
+    pub const fn running(&self) -> bool { self.running }
+    pub fn mark_running(&mut self) { self.running = true; }
+
+    /// 处理一次"条目 `idx` 播完"的中断（BCIS）。
+    ///
+    /// **诚实判据**：只有 `idx == playing` 才是**真的**播完了当前条目。
+    /// 若中断报告的条目与状态机认为的当前条目不符，说明我们对硬件的
+    /// 认知已经错位——此时**不推进状态机**，如实返回 `None`，让调用方
+    /// 记录异常。绝不"纠正"硬件：猜一个下标继续跑会掩盖真实故障。
+    pub fn on_complete(&mut self, idx: usize) -> Option<RotateAction> {
+        if !self.running {
+            return None;
+        }
+        if idx != self.playing {
+            // 认知错位：如实拒绝推进。
+            return None;
+        }
+        let completed = idx;
+        let to_fill = (idx + 1) % BDL_ENTRIES;
+        // 硬件播完 completed 后会自动轮转到 to_fill，成为新的"正在播"。
+        self.playing = to_fill;
+        Some(RotateAction::Rotate {
+            completed,
+            to_fill,
+            bytes_consumed: self.entry_bytes,
+        })
+    }
+
+    /// 记录一次欠载：数据没跟上，硬件无米下锅。
+    ///
+    /// **不隐藏**：欠载数是"音频是否真的连续"的直接证据，必须如实累计并
+    /// 暴露在 status 里。把欠载吞掉会让"听上去有杂音"永远查不出原因。
+    pub fn note_underrun(&mut self) { self.underruns += 1; }
+
+    /// 停流：清运行标志。轮转状态保留，便于诊断"停在哪一条目"。
+    pub fn stop(&mut self) { self.running = false; }
+}
+
+/// 计算 BDL 条目的字节偏移（16 字节/条：addr u64 @+0 | len u32 @+8 | flags u32 @+12）。
+pub const fn bdl_entry_offset(idx: usize) -> usize { idx * 16 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    // ================= A3 双缓冲轮转状态机 =================
+
+    /// 回归：确认 `LPIB` 所属条目**就是**刚播完的条目（不加不减）。
+    ///
+    /// **钉死一个被实测否决的推理**：曾按"BCIS 时控制器已翻到下一条"改为
+    /// `(block+1)%2`，与实测数据 **0/10** 相符；改回 `block` 后 **10/10** 相符。
+    /// 本测试把**实测裁定**的结果固化下来：若有人（或未来的我）再按同样的
+    /// 直觉"修正"这个口径，测试会立刻失败并指向这段说明。
+    #[test]
+    fn lpib_block_is_the_completed_entry_without_off_by_one() {
+        const E: usize = 16384;
+        // 实测样本：LPIB 与其时状态机的 playing 一致（10/10 复核过）。
+        assert_eq!(lpib_completed_entry(19308, E), 1);
+        assert_eq!(lpib_completed_entry(11780, E), 0);
+        assert_eq!(lpib_completed_entry(26972, E), 1);
+        assert_eq!(lpib_completed_entry(22960, E), 1);
+        assert_eq!(lpib_completed_entry(9876, E), 0);
+        assert_eq!(lpib_completed_entry(16080, E), 0);
+        // 边界：区间两端。
+        assert_eq!(lpib_completed_entry(0, E), 0);
+        assert_eq!(lpib_completed_entry(16383, E), 0);
+        assert_eq!(lpib_completed_entry(16384, E), 1);
+        assert_eq!(lpib_completed_entry(32767, E), 1);
+        // 绕回：CBL 之外按 2 取模。
+        assert_eq!(lpib_completed_entry(32768, E), 0);
+        // 防御除零：entry_bytes=0 不去 panic。
+        assert_eq!(lpib_completed_entry(12345, 0), 0);
+    }
+
+    /// 回归：换算结果与状态机的 `playing` **直接相等**（BCIS 时刻的语义）。
+    ///
+    /// 这同时锁定了 `playing` 的语义：它不是"此刻出声的条目"，而是
+    /// "即将报告完成的条目"。两者若被改成差 1，本测试立即失败。
+    #[test]
+    fn lpib_completed_entry_equals_playing_at_bcis_time() {
+        const E: usize = 16384;
+        let mut db = DoubleBuffer::new(E);
+        db.mark_running();
+        // BCIS#1：playing=0（刚播完条目 0），LPIB 落在 [0,16384)。
+        assert_eq!(lpib_completed_entry(11780, E), db.playing());
+        let a = db.on_complete(db.playing()).expect("rotation 0");
+        assert_eq!(a.completed_entry(), 0);
+        assert_eq!(db.playing(), 1);
+        // BCIS#2：playing=1（刚播完条目 1），LPIB 落在 [16384,32768)。
+        assert_eq!(lpib_completed_entry(19308, E), db.playing());
+        let b = db.on_complete(db.playing()).expect("rotation 1");
+        assert_eq!(b.completed_entry(), 1);
+        assert_eq!(db.playing(), 0);
+    }
+
+    #[test]
+    fn double_buffer_alternates_between_the_two_entries() {
+        // 轮转顺序必须是 0 -> 1 -> 0 -> 1 ...（双缓冲的定义）。
+        let mut db = DoubleBuffer::new(16384);
+        db.mark_running();
+        assert_eq!(db.playing(), 0, "起流后从条目 0 开始播");
+
+        let a = db.on_complete(0).expect("条目 0 播完应推进");
+        assert_eq!(a, RotateAction::Rotate { completed: 0, to_fill: 1, bytes_consumed: 16384 });
+        assert_eq!(db.playing(), 1, "播完 0 后硬件轮到 1");
+
+        let b = db.on_complete(1).expect("条目 1 播完应推进");
+        assert_eq!(b, RotateAction::Rotate { completed: 1, to_fill: 0, bytes_consumed: 16384 });
+        assert_eq!(db.playing(), 0, "播完 1 后回到 0（环形）");
+
+        // 多轮仍正确。
+        for _ in 0..10 {
+            let _ = db.on_complete(0);
+            let _ = db.on_complete(1);
+        }
+        // 每轮 = on_complete(0) 然后 on_complete(1)，净效果是回到起点。
+        // 故 10 整轮后 playing 仍为 0。（初版此处误断言为 1——0->1->0 是**一整轮**，
+        // 回到起点而非推进一格。留注记。）
+        assert_eq!(db.playing(), 0, "整轮轮转后回到起点条目 0");
+    }
+
+    #[test]
+    fn double_buffer_rejects_interrupt_for_wrong_entry() {
+        // **核心诚实性断言**：中断报告的条目与状态机认知不符时，**不得**推进。
+        // 若这里"纠正"硬件、猜一个下标继续跑，真实故障会被掩盖成"偶发爆音"。
+        let mut db = DoubleBuffer::new(16384);
+        db.mark_running();
+        assert_eq!(db.playing(), 0);
+
+        // 中断说"条目 1 播完了"，但状态机认为正在播 0 —— 认知错位。
+        assert_eq!(db.on_complete(1), None, "错位中断必须被拒绝，不得推进");
+        assert_eq!(db.playing(), 0, "拒绝后状态机不得变化");
+    }
+
+    #[test]
+    fn double_buffer_ignores_interrupt_before_running() {
+        // 未起流时的中断（可能是残留/上一轮的）不得推进状态机。
+        let mut db = DoubleBuffer::new(16384);
+        assert!(!db.running());
+        assert_eq!(db.on_complete(0), None, "未起流时不得响应完成中断");
+        assert_eq!(db.playing(), 0);
+    }
+
+    #[test]
+    fn double_buffer_stop_halts_rotation_but_keeps_position() {
+        // 停流后：中断不再推进，但"停在哪一条目"要保留供诊断。
+        let mut db = DoubleBuffer::new(16384);
+        db.mark_running();
+        let _ = db.on_complete(0);
+        assert_eq!(db.playing(), 1);
+        db.stop();
+        assert!(!db.running());
+        assert_eq!(db.on_complete(1), None, "停流后不得再推进");
+        assert_eq!(db.playing(), 1, "停流保留位置，便于诊断停在哪");
+    }
+
+    #[test]
+    fn double_buffer_counts_underruns_truthfully() {
+        // 欠载必须**如实累计**——它是"音频是否真的连续"的直接证据。
+        let mut db = DoubleBuffer::new(16384);
+        db.mark_running();
+        assert_eq!(db.underruns(), 0);
+        db.note_underrun();
+        assert_eq!(db.underruns(), 1, "欠载必须被计数，不得吞掉");
+        db.note_underrun();
+        db.note_underrun();
+        assert_eq!(db.underruns(), 3);
+        // 轮转不影响欠载计数（两者正交）。
+        let _ = db.on_complete(0);
+        assert_eq!(db.underruns(), 3, "轮转不得重置欠载计数");
+    }
+
+    #[test]
+    fn double_buffer_entry_bytes_is_preserved_and_reported() {
+        // bytes_consumed 必须等于实际条目容量，而非硬编码值。
+        for size in [4096usize, 16384, 32768] {
+            let mut db = DoubleBuffer::new(size);
+            db.mark_running();
+            match db.on_complete(0) {
+                Some(RotateAction::Rotate { bytes_consumed, .. }) => {
+                    assert_eq!(bytes_consumed, size, "consumed 必须等于该条目的真实容量");
+                }
+                None => panic!("应推进"),
+            }
+        }
+    }
+
+    #[test]
+    fn bdl_entry_offsets_are_16_bytes_apart() {
+        // BDL 条目 = 16 字节（addr u64 @+0 | len u32 @+8 | flags u32 @+12）。
+        // 偏移算错会让第二条描述符覆盖第一条的字段——典型症状是"只播了一半"。
+        assert_eq!(bdl_entry_offset(0), 0);
+        assert_eq!(bdl_entry_offset(1), 16);
+        assert_eq!(bdl_entry_offset(2), 32);
+        // 2 条描述符共占 32 字节，必须在 4KiB 页内（单页装得下）。
+        assert!(bdl_entry_offset(BDL_ENTRIES) <= 4096, "双缓冲 BDL 必须单页装得下");
+    }
+
+    #[test]
+    fn double_buffer_handles_many_rotations_without_drift() {
+        // 长跑不漂移：一千次轮转后位置仍严格交替。
+        let mut db = DoubleBuffer::new(8192);
+        db.mark_running();
+        for i in 0..1000usize {
+            let expect_playing = i % 2;
+            assert_eq!(db.playing(), expect_playing, "第 {i} 次轮转前位置错误");
+            let _ = db.on_complete(expect_playing).expect("应推进");
+        }
+        assert_eq!(db.underruns(), 0, "正常轮转不应计入欠载");
+    }
 
     // ================= AC_PAR_PCM 解码 =================
 

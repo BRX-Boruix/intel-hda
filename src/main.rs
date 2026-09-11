@@ -374,9 +374,29 @@ pub const SD_CTL_STREAM_RESET: u32 = 1 << 0;
 pub const SD_CTL_DMA_START: u32 = 1 << 1;
 pub const SD_CTL_TAG_SHIFT: u32 = 20;
 pub const SD_CTL_TAG_MASK: u32 = 0xf << 20;
-// 流状态字节（SD_STS，偏移 +3）：FIFO 就绪位。
+// 流状态字节（SD_STS，字节寄存器，偏移 +3）。规范 §3.3.3：
+//   bit0-1 : FIFO 错误 / FIFO 就绪（FIFORDY）
+//   bit2   : BCIS —— 缓冲完成中断状态（**A3 中断驱动的主判据**）
+//   bit3   : FIFOE —— FIFO 错误
+//   bit4   : DESE —— 描述符错误
+//
+// 【修正】此前写作 `SD_STS_FIFO_READY = 1 << 5`，与规范不符（FIFORDY 在 bit1）。
+// 该常量从未被使用，故一直没暴露——A3 起要真正读 SD_STS，必须先改正，
+// 否则等中断时会等一个永远不置位的位。
 pub const SD_REG_STS: u64 = 0x03;
-pub const SD_STS_FIFO_READY: u32 = 1 << 5;
+/// FIFO 就绪（规范 bit1）。
+pub const SD_STS_FIFORDY: u32 = 1 << 1;
+/// 缓冲完成中断状态：**A3 双缓冲轮转的驱动事件**。
+pub const SD_STS_BCIS: u32 = 1 << 2;
+/// FIFO 错误。
+pub const SD_STS_FIFOE: u32 = 1 << 3;
+/// 描述符错误（BDL 条目非法）。起流后若置位，说明描述符编程有误。
+pub const SD_STS_DESE: u32 = 1 << 4;
+// 流中断控制（字节寄存器，偏移 +2）：
+//   bit0 : 中断使能（IE）—— **必须置位**，否则 BCIS 不会产生设备中断。
+pub const SD_REG_ICS: u64 = 0x02;
+/// 流中断使能。不置位则 BCIS 永不触发设备中断——A3 会"等不到中断"。
+pub const SD_ICS_IE: u32 = 1 << 0;
 // 流位置缓冲（SD_LPIB，偏移 +4）：控制器写入的当前 DMA 字节位置。
 // 规范建议优先读 DPIB（下方 DPLBASE 指向的控制器级位置缓冲），此处保留偏移定义。
 pub const SD_REG_LPIB: u64 = 0x04;
@@ -435,24 +455,52 @@ fn hda_out_stream_location(m: &HdaMmio) -> Result<(u64, u64), Error> {
 // 各字段的**唯一定义在 lib.rs**（S15）：那里是纯逻辑，可被宿主测试穷举验证
 // 位打包是否正确。此处只做别名，不重复定义数值。
 pub use intel_hda::{
-    FMT_BITS_CODE_16, FMT_MULT_X1, FMT_RATE_CODE_48K, make_format_word, parse_format_word,
-    WIDGET_AUDIO_OUTPUT, WIDGET_PIN_COMPLEX,
+    FMT_BITS_CODE_16, FMT_MULT_X1, FMT_RATE_CODE_32K, FMT_RATE_CODE_44K1, FMT_RATE_CODE_48K,
+    make_format_word, parse_format_word, WIDGET_AUDIO_OUTPUT, WIDGET_PIN_COMPLEX,
 };
 
 /// 本驱动声明要用的音频参数（**断言值**，与能力位图比对）。
 pub const FMT_CHANNELS: u32 = 2;      // 立体声
 pub const FMT_BITS: u32 = 16;         // 16 位样本
-pub const FMT_RATE_HZ: u32 = 48000;   // 48kHz
+
+/// 采样率：**48000 Hz**。
+///
+/// **为何是 48000 而非 44100**（实测裁决，非偏好）：曾尝试改为 44100 以匹配
+/// QEMU wav 后端落盘的 WAV 速率，但**codec 拒绝了**——下发 `0x0111`（44.1k）
+/// 后回读得到 `0x0011`（48k），说明 QEMU 的 hda-output codec 内部固定 48kHz。
+/// R1 的门禁据回读如实**拒绝起流**（而非按错误格式硬跑），这正是它存在的意义。
+///
+/// 结论（诚实记录，见 unittodo9 批次三）：QEMU 在 codec(48k) 与 wav 后端(44.1k)
+/// 之间**内部重采样**，故"落盘 WAV 与写入逐字节一致"这一最强判据在 QEMU 上
+/// **无法达成**。这不是驱动缺陷，而是 QEMU 的模型限制。
+pub const STREAM_RATE_HZ: u32 = FMT_RATE_HZ;
+pub const FMT_RATE_HZ: u32 = 48000;   // 48kHz（codec 实际接受的速率）
+
+/// AC_FMT 采样率编码（供 `make_format_word` 使用，随 `FMT_RATE_HZ` 而变）。
+///
+/// 这个映射**不是** 0/1/2 顺序对应 48k/44.1k/32k 的猜测——它取自规范
+/// §3.7.1.2 的 `AC_FMT_BASE_*` 定义。若改了 `FMT_RATE_HZ` 却忘了改这里，
+/// 下面的 `const _: () = assert!(...)` 会在**编译期**报错。
+pub const FMT_RATE_CODE: u32 = FMT_RATE_CODE_48K;
+
+// 编译期一致性护栏：采样率与其编码必须对应，否则格式字会指向另一个速率
+// （设备按错误速率解码 -> 音调不对，且不报错）。S13/S19。
+const _: () = assert!(
+    (FMT_RATE_HZ == 48000 && FMT_RATE_CODE == FMT_RATE_CODE_48K)
+        || (FMT_RATE_HZ == 44100 && FMT_RATE_CODE == FMT_RATE_CODE_44K1)
+        || (FMT_RATE_HZ == 32000 && FMT_RATE_CODE == FMT_RATE_CODE_32K),
+    "FMT_RATE_HZ 与 FMT_RATE_CODE 必须一一对应（规范 §3.7.1.2）"
+);
 
 /// 音频格式字：2ch/16bit/48k。由命名字段**算出**，不再是裸字面量。
 ///
 /// 等价性由宿主测试 `fmt_word_matches_the_historically_hardcoded_value` 保证：
 /// 它断言此为 `0x11`——即改造前后逐位一致。
-pub const STREAM_FMT: u32 = make_format_word(FMT_CHANNELS, FMT_BITS_CODE_16, FMT_RATE_CODE_48K, FMT_MULT_X1);
+pub const STREAM_FMT: u32 = make_format_word(FMT_CHANNELS, FMT_BITS_CODE_16, FMT_RATE_CODE, FMT_MULT_X1);
 pub const STREAM_TAG: u32 = 1;
 
 /// R1 求证用的断言值（供 `query_and_gate_format` 使用，S15 单点定义）。
-pub const STREAM_RATE_HZ: u32 = FMT_RATE_HZ;
+/// `STREAM_RATE_HZ` 已在上方随 `FMT_RATE_HZ` 定义，此处不重复（避免两个事实源）。
 pub const STREAM_BITS: u32 = FMT_BITS;
 pub const STREAM_CHANNELS: u32 = FMT_CHANNELS;
 
@@ -462,205 +510,14 @@ pub const AC_VERB_SET_CHANNEL_STREAMID: u32 = 0x706;
 pub const AC_VERB_GET_STREAM_FORMAT: u32 = 0x0a00;
 pub const AC_VERB_GET_CONV: u32 = 0x0f06;
 
-/// 填一块 16bit 立体声 48k 正弦音到 dst（frames 帧数）。
-fn fill_sine(dst: *mut u16, frames: usize, freq: u32) {
-    // 纯整数相位累加，避免 f32 采样（no_std 无 libm 也能做，用整数查表近似正弦）。
-    // 用 16 位有符号采样；简单相位 sin 近似：此处用查表 256 点正弦。
-    const LEN: usize = 256;
-    static TABLE: [i16; LEN] = make_sine_table();
-    let sr = 48000u32;
-    let mut ph: u32 = 0;
-    // 每帧每周期推进 = freq/sr * LEN 步。
-    let step = ((freq) * LEN as u32 / sr) as u32;
-    for i in 0..frames {
-        let s = TABLE[(ph as usize) & (LEN - 1)] as i16;
-        unsafe { core::ptr::write_volatile(dst.add(i * 2), s as u16) };
-        unsafe { core::ptr::write_volatile(dst.add(i * 2 + 1), s as u16) };
-        ph = ph.wrapping_add(step.max(1));
-    }
-}
-
-const fn make_sine_table() -> [i16; 256] {
-    let mut t = [0i16; 256];
-    let mut i = 0;
-    while i < 256 {
-        // 16 位正弦峰 ~±16384；避免浮点，用 512 点二次近似法过于复杂，
-        // 此处用 1/4 正弦对称递推采样：取 sin 表近似=对每一度算 i*2π/256。
-        // no_std const fn 无浮点/三角函数，改用分段线性三角波近似正弦（纯整数）。
-        // 三角波在音色上是 100% 谐波，听感不同但仍是真实 PCM。为贴近正弦，
-        // 用 8 段抛物线近似 x(1-x) 造软失真近正弦——这里取最简：三角波作可听证据。
-        let x = (i as i32) % 256;
-        let v = if x < 128 { (x * 256) / 128 - 128 } else { 384 - (x * 256) / 128 };
-        t[i] = ((v * 127) / 128) as i16;
-        i += 1;
-    }
-    t
-}
-
-
-/// 播一段 PCM：配置 codec 输出转换器绑定流 + 编程 OUT 流描述符 + 起 DMA。
-/// 返回缓冲用户 VA（释放时用）与是否有真实 DMA 推进证据（读 SDnLPIB）。
-fn start_playback(cad: u32, conv: u32, mmio: &HdaMmio) -> Result<(u64, u64), Error> {
-    // 两次**独立**的一致性 DMA 分配：BDL 独占 1 页、PCM 独占 8 页。
-    const FRAMES: usize = 8192;                 // 帧数
-    const PCM_BYTES: u32 = (FRAMES * 4) as u32; // 帧*2ch*2B = 32768
-    const PAGE: u32 = 4096;
-    let bdl_va = driver_dma_alloc(PAGE as u64)?;
-    let bdl_phys = driver_dma_phys(bdl_va)?;
-    let pcm_va = driver_dma_alloc(PCM_BYTES as u64)?;
-    let pcm_phys = driver_dma_phys(pcm_va)?;
-    let bdl_v = bdl_va as *mut u8;
-    let pcm_v = pcm_va as *mut u8;
-    logf(format_args!("[intel-hda] bdl vaddr={bdl_va:#x} phys={bdl_phys:#x}\n"));
-    logf(format_args!("[intel-hda] pcm vaddr={pcm_va:#x} phys={pcm_phys:#x} len={PCM_BYTES}\n"));
-
-    // 填 BDL：addr=u64 LE | len=u32@+8 | flags=u32@+12。
-    // 用**两条**各 0x4000 的描述符（LVI=1，末条置 IOC）覆盖整个 PCM 区，
-    // 以检验单条描述符（LVI=0）是否被控制器/设备侧的环形语义拒绝。
-    const HALF: u32 = PCM_BYTES / 2;
-    // BDL 条目 = 16 字节：addr(u64)@+0 | len(u32)@+8 | flags(u32)@+12。
-    // 用**字节偏移**显式寻址，避免指针类型转换带来的步进歧义。
-    unsafe {
-        let put = |off: usize, bytes: &[u8]| {
-            for (i, b) in bytes.iter().enumerate() {
-                core::ptr::write_volatile(bdl_v.add(off + i), *b);
-            }
-        };
-        // entry 0 @ byte 0
-        put(0, &pcm_phys.to_le_bytes());
-        put(8, &HALF.to_le_bytes());
-        put(12, &0u32.to_le_bytes());
-        // entry 1 @ byte 16（末条，IOC=bit0）
-        put(16, &(pcm_phys + HALF as u64).to_le_bytes());
-        put(24, &HALF.to_le_bytes());
-        put(28, &1u32.to_le_bytes());
-        core::arch::x86_64::_mm_sfence();
-    }
-    let b0 = unsafe { core::ptr::read_volatile(bdl_v as *const u64) };
-    let b1 = unsafe { core::ptr::read_volatile((bdl_v as *const u32).add(2)) };
-    logf(format_args!("[intel-hda] BDL wrote: addr=0x{b0:x} len={b1}\n"));
-    // 【自证】逐字节回读 BDL 页前 16 字节并原样打印：不依赖任何跨 boot 的地址配对，
-    // 报告值即本进程此刻在该 VA 看到的内容（页表映射真值）。
-    {
-        let mut bytes = [0u8; 32];
-        for i in 0..32usize {
-            bytes[i] = unsafe { core::ptr::read_volatile(bdl_v.add(i)) };
-        }
-        logf(format_args!(
-            "[intel-hda] BDL bytes[{bdl_phys:#x}]: e0={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}/{}{}{}{}/{}{}{}{} e1={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}/{}{}{}{}/{}{}{}{}\n",
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31]
-        ));
-        // 同时把解码值打出来，便于与 QEMU 的 bdl/N 日志逐字段对照。
-        let e0a = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let e0l = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let e1a = u64::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23]]);
-        let e1l = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-        logf(format_args!("[intel-hda] BDL decoded: e0 addr={e0a:#x} len={e0l:#x} | e1 addr={e1a:#x} len={e1l:#x}\n"));
-    }
-    // 填 PCM（方波/正弦）。
-    fill_sine(pcm_v as *mut u16, FRAMES, 440);
-
-    // 1. codec 输出转换器：绑定流号 + 设格式（先于启动，让控制器起流时可匹配）。
-    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_CHANNEL_STREAMID, STREAM_TAG << 4);
-    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_STREAM_FORMAT, STREAM_FMT);
-    let sfmt = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_STREAM_FORMAT, 0).unwrap_or(0);
-    let sconv = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_CONV, 0).unwrap_or(0);
-    logf(format_args!("[intel-hda] codec conv {conv} fmt=0x{sfmt:04x} conv=0x{sconv:04x}\n"));
-
-    // 2. 位置缓冲（DPLBASE，控制器级）**必须在起流之前**编程：HDA 规范要求
-    //    DPLBASE 在流未运行时设置；起流后再写会打断引擎状态。
-    let posv = driver_dma_alloc(64)?;
-    let posphys = driver_dma_phys(posv)?;
-    for i in 0..64u64 { unsafe { core::ptr::write_volatile((posv as *mut u8).add(i as usize), 0u8) }; }
-    mmio.write32(REG_DPLBASE, (posphys as u32) | 1); // DPEN bit0 + 基址
-    mmio.write32(REG_DPUBASE, (posphys >> 32) as u32);
-    // 回读确认 DPLBASE 真正锁存（QEMU wmask=0xffffff81，bit0=DPEN 可写）。
-    let dp_rb = mmio.read32(REG_DPLBASE).unwrap_or(0);
-    logf(format_args!(
-        "[intel-hda] DPLBASE write {:#010x} (pos phys {posphys:#x}) read-back {dp_rb:#010x} DPEN={}\n",
-        (posphys as u32) | 1,
-        (dp_rb & 1) != 0
-    ));
-
-    // 3. 流描述符：SRST 置位→清零握手 → CBL/LVI/FMT/BDL → RUN。
-    // 基址由 GCAP 的 ISS/OSS 经规范公式推出（输出流起始索引 = ISS+1）。
-    let (stream_idx, base) = hda_out_stream_location(&mmio)?;
-    mmio.write32(base + SD_REG_CTL, SD_CTL_STREAM_RESET);
-    // 真实等待 SRST 生效（读回该位），而不是盲目 yield。
-    let mut srst_ok = false;
-    for _ in 0..100_000u32 {
-        if mmio.read32(base + SD_REG_CTL).unwrap_or(0) & SD_CTL_STREAM_RESET != 0 {
-            srst_ok = true;
-            break;
-        }
-        let _ = yield_now();
-    }
-    logf(format_args!("[intel-hda] stream SRST set ack={srst_ok}
-"));
-    mmio.write32(base + SD_REG_CTL, 0);
-    let mut srst_clr = false;
-    for _ in 0..100_000u32 {
-        if mmio.read32(base + SD_REG_CTL).unwrap_or(1) & SD_CTL_STREAM_RESET == 0 {
-            srst_clr = true;
-            break;
-        }
-        let _ = yield_now();
-    }
-    logf(format_args!(
-        "[intel-hda] stream SRST cleared ack={srst_clr} CTL={:#010x}\n",
-        mmio.read32(base + SD_REG_CTL).unwrap_or(0)
-    ));
-    // CBL/LVI/FMT/BDL 在 SRST 清零后、RUN 之前一次性编程。
-    mmio.write32(base + SD_REG_BDLPL, (bdl_phys & 0xffff_ffff) as u32);
-    mmio.write32(base + SD_REG_BDLPU, (bdl_phys >> 32) as u32);
-    mmio.write32(base + SD_REG_CBL, PCM_BYTES);
-    mmio.write16(base + SD_REG_LVI, 1); // 2 条描述符（entry 0/1）。
-    mmio.write16(base + SD_REG_FMT, STREAM_FMT as u16);
-    // 回读四个描述符寄存器，确认控制器真的收下了（而非被静默丢弃）。
-    let rdbdlpl = mmio.read32(base + SD_REG_BDLPL).unwrap_or(0);
-    let rdcbl = mmio.read32(base + SD_REG_CBL).unwrap_or(0);
-    let rdlvi = mmio.read16(base + SD_REG_LVI).unwrap_or(0);
-    let rdfmt = mmio.read16(base + SD_REG_FMT).unwrap_or(0);
-    logf(format_args!(
-        "[intel-hda] SD regs rb: BDLPL={rdbdlpl:#010x} (want {:#010x}) CBL={rdcbl:#x} (want {PCM_BYTES:#x}) LVI={rdlvi} FMT={rdfmt:#06x} (want {STREAM_FMT:#06x})\n",
-        (bdl_phys & 0xffff_ffff) as u32
-    ));
-    // 4. 起流：stream tag + RUN。
-    mmio.write32(base + SD_REG_CTL, ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK) | SD_CTL_DMA_START);
-    logf(format_args!("[intel-hda] OUT stream started (RUN) @ base {base:#x}\n"));
-
-    // 5. 轮询 DPIB 中的 LPIB，判断 DMA 是否真的在推进。
-    //
-    //    QEMU 写 DPIB 的地址是 dp_lbase + 8 * (st - d->st)，其中 (st - d->st) 是
-    //    **数组下标**（= stream_idx），而非流号。故偏移 = 8*stream_idx 字节
-    //    = u32 下标 2*stream_idx。此处与描述符基址同源，避免两处硬编码不一致。
-    //
-    //    用轮询而非固定长睡：一旦观察到推进即可返回，无推进时才耗尽预算。
-    //    LPIB 由控制器在每次 DMA 搬运后写回，是"流真的在跑"的直接证据。
-    let lpib_slot = (posv as *const u32).wrapping_add((stream_idx as usize) * 2);
-    let mut lpib_last = 0u32;
-    let mut advanced = false;
-    for _ in 0..40u32 {
-        let _ = sleep(1_000_000);
-        let cur = unsafe { core::ptr::read_volatile(lpib_slot) };
-        if cur != lpib_last {
-            advanced = true;
-            // 已观察到推进；再取一次确认稳定后即可退出，无需跑满 40 轮。
-            let _ = sleep(1_000_000);
-            lpib_last = unsafe { core::ptr::read_volatile(lpib_slot) };
-            break;
-        }
-        let _ = yield_now();
-    }
-    logf(format_args!(
-        "[intel-hda] DPIB stream_idx={stream_idx} LPIB={lpib_last} advanced={advanced}\n"
-    ));
-    Ok((bdl_va, if advanced { 1 } else { 0 }))
-}
-
+// 【A3 已移除】旧的一次性播放路径（fill_sine / make_sine_table / start_playback）。
+//
+// 保留此注记而非静默删除，是为了让"这里为什么少了东西"可被追溯。旧路径用
+// fill_sine() **凭空生成**正弦——它不是任何真实数据源，因此无法证明"写进去的
+// 字节被设备播出来了"。A3 的流式路径数据全部来自 ring（AUDIO_FETCH），这才
+// 让逐字节比对成为可能（QEMU -audiodev wav 落盘 vs 写入内容）。
+//
+// 删除而非 #[allow(dead_code)] 保留：留着会让人以为系统里还有两条播放路径。
 
 /// R1：读 codec 能力位图并**用它们裁决格式**（plan §11.2 步骤 2）。
 ///
@@ -754,6 +611,272 @@ fn fmt_widget_kind(nid: u32) -> alloc::string::String {
 /// 本批次**只读不写**：把能力如实记录，不据此改变行为。理由是路由求解
 /// （plan §11.2 步骤 3）是独立的、更大的工作项，混在 R1 里会让"能力查询"
 /// 这个已经做对的东西无法单独验收（S24 单组件专注）。
+
+// ---------- A3：流式播放引擎 ----------
+
+/// 双缓冲每半块的字节数：16 KiB。
+///
+/// 为何选 16 KiB：48kHz/16bit/立体声 = 192000 B/s，16 KiB ≈ 85ms 音频。
+/// 这个深度足以吸收调度抖动（中断迟到几十毫秒也不至于欠载），又不至于
+/// 让"停流"后还要等太久才静音。
+pub const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+/// 流式播放的运行时状态。
+struct StreamState {
+    /// 双缓冲轮转状态机（纯逻辑，已单测）。
+    db: intel_hda::DoubleBuffer,
+    /// 每半块的 DMA 缓冲用户 VA（2 条）。
+    buf_va: [u64; intel_hda::BDL_ENTRIES],
+    /// 每条描述符的物理地址（供改写 BDL 用，实际起流后不改）。
+    buf_phys: [u64; intel_hda::BDL_ENTRIES],
+    /// 每块**真实**取到的字节数（补静音部分不计）。
+    ///
+    /// **为何必须逐块记账**：`commit(n)` 的 `n` 只能是"该块真实从 ring 取走的
+    /// 字节数"。若按块容量（16384）提交，而实际只取到 256，内核会**正确拒绝**
+    /// （InvalidParam）——因为提交量不能超过"已取未提交"水位（S19）。
+    /// 用真实值记账，提交量永远与取走量一致。
+    chunk_filled: [usize; intel_hda::BDL_ENTRIES],
+    /// 已成功 fetch 并写入缓冲的总字节数（证据用）。
+    fetched_total: u64,
+    /// 已 commit 的总字节数（证据用）。
+    committed_total: u64,
+    /// 已处理的 BCIS 次数（活性校验用，见 `stream_loop`）。
+    rotations: u64,
+    /// 首次 BCIS 时的 LPIB（作为"是否前进"的基线）。
+    first_lpib: usize,
+    /// LPIB 是否已证实前进过（**DMA 在消费**的直接证据）。
+    lpib_advanced: bool,
+}
+
+/// 把 PCM 写入指定的 DMA 缓冲（可能不足一整块，余下补静音）。
+///
+/// 返回实际写入的**真实数据**字节数。补静音的部分不计入——它是"没数据"
+/// 的填充，统计时必须与之区分，否则欠载会被伪装成"数据充足"。
+
+/// 把 DMA 缓冲的前 `n` 字节打印成 hex（诊断用，便于与写端逐字节比对）。
+///
+/// **为何需要**：A3 的最终判据是"写进去的字节被设备播出来了"。当外部抓取
+/// （QEMU -audiodev wav）拿到的内容与预期不符时，必须能**定位断层在哪一段**：
+///   ring 里对不对？→ DMA 缓冲里对不对？→ 设备播出来对不对？
+/// 只在驱动侧读回 DMA 缓冲，才能把"驱动搬错了"与"设备/后端播错了"分开。
+/// 否则只能猜，那等于没有诊断。
+fn dump_dma_head(tag: &str, va: u64, n: usize) {
+    let p = va as *const u8;
+    logf(format_args!("[intel-hda] A3 dump {tag} first {n} bytes:\n"));
+    let mut i = 0usize;
+    while i < n {
+        let mut line = alloc::string::String::new();
+        let chunk = core::cmp::min(16, n - i);
+        for k in 0..chunk {
+            let b = unsafe { core::ptr::read_volatile(p.add(i + k)) };
+            line.push_str(&alloc::format!("{b:02x} "));
+        }
+        logf(format_args!("[intel-hda] A3 dump   +{i:04x}: {line}\n"));
+        i += chunk;
+    }
+}
+
+/// A3 数据通路自证：DMA 缓冲里的内容 **必须** 与 ring 里的内容逐字节一致。
+///
+/// 做法：取一份**影子副本**——填写前先把要写入的字节留一份，填写后读回 DMA
+/// 缓冲，逐字节比对。比对失败即如实报告（说明 memcpy/DMA 地址/长度有误）。
+///
+/// 这不是"自测通过就算完"：它只证明**驱动搬得对**，不证明设备播得对。
+/// 设备侧仍必须有独立证据（WAV 抓取 / 示波器）。二者缺一不可。
+fn verify_chunk_matches_ring(dst_va: u64, want: usize) -> bool {
+    // 影子副本：从用户视角"应该"出现在 DMA 缓冲里的字节。
+    let mut shadow = alloc::vec::Vec::new();
+    if shadow.try_reserve_exact(want).is_err() {
+        return false;
+    }
+    shadow.resize(want, 0u8);
+    // 从 ring peek 一份（不消费、不推进读指针，故不影响真实数据流）。
+    match libsys::audio::fetch(&mut shadow) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    // 读回 DMA 缓冲，逐字节比对。
+    let p = dst_va as *const u8;
+    for i in 0..want {
+        let got = unsafe { core::ptr::read_volatile(p.add(i)) };
+        if got != shadow[i] {
+            logf(format_args!(
+                "[intel-hda] A3 verify MISMATCH at +{i}: dma={got:02x} ring={:02x}\n",
+                shadow[i]
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+fn fill_chunk_from_ring(dst_va: u64, want: usize) -> usize {
+    let dst = dst_va as *mut u8;
+    // **必须只调一次 fetch**（S26 实现期自查发现的关键错误）。
+    //
+    // `AUDIO_FETCH` 是 **peek 语义**：把数据拷出来但**不推进读指针**——推进要
+    // 由 `AUDIO_COMMIT` 在"硬件确实播完"之后完成（两阶段语义，plan §3.2）。
+    //
+    // 初版这里写成了 `while got < want { fetch(...) }` 的循环，期望每次 fetch
+    // 都往前推进。但 peek 不推进，于是**每一轮都重读同样的开头字节**，把缓冲
+    // 填成"同一小段数据的重复"。实测症状：ring 里其实只有 256 字节，却报告
+    // "fetched 16384"，随后 `commit(16384)` 被内核**正确拒绝**（InvalidParam）
+    // ——内核的拒绝是对的，错的是这个循环。
+    //
+    // 正确做法：一次 fetch 取走"当前可用的至多 want 字节"，返回**真实**取到的
+    // 数量；剩余部分补静音。调用方按真实数量记账并在播完后 commit。
+    let slice = unsafe { core::slice::from_raw_parts_mut(dst, want) };
+    let got = match libsys::audio::fetch(slice) {
+        Ok(n) => n,
+        // EAGAIN = 暂时无数据（或超时）。如实返回 0，由调用方按欠载处理。
+        Err(_) => 0,
+    };
+    if got < want {
+        // 补静音，让硬件有完整的块可播。不补的话缓冲区尾部是**上一轮的陈旧
+        // 数据**，表现为"重复的爆音"——比静音难诊断得多。
+        unsafe {
+            core::ptr::write_bytes(dst.add(got), 0, want - got);
+        }
+    }
+    got
+}
+
+/// A3：中断驱动的流式播放主循环。**永不返回**（驱动常驻）。
+///
+/// 流程（plan §4.2）：
+///   1. 预填两个缓冲块；
+///   2. 起流；
+///   3. 循环等 BCIS 中断：COMMIT 已播完的块 → FETCH 填下一块。
+///
+/// **诚实性**：欠载如实计数并周期披露；中断等不到时如实超时报告，
+/// 绝不"看起来在跑"就当作正常。
+fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -> ! {
+    // 未供数时的行为：如实记录并静音续播，而不是停流（停流会让调用方
+    // 的后续写入永远没人消费）。
+    let mut idle_rounds: u32 = 0;
+    loop {
+        // 等待 BCIS。超时用作"心跳"：即使没有中断也定期复查状态。
+        let got_irq = match driver_irq_wait(uio_id, 100_000_000) {
+            Ok(b) => b,
+            Err(e) => {
+                logf(format_args!("[intel-hda] stream: irq_wait error {e:?}; stopping stream\n"));
+                st.db.stop();
+                // 如实停流：清 RUN 位。
+                let ctl = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
+                mmio.write32(sd_base + SD_REG_CTL, ctl & !SD_CTL_DMA_START);
+                loop { let _ = libsys::yield_now(); }
+            }
+        };
+
+        // 读 SD_STS：确认是不是 BCIS，并**清位**（写 1 清除）。
+        let sts = mmio.read8(sd_base + SD_REG_STS).unwrap_or(0);
+        if sts & (SD_STS_DESE as u8) != 0 {
+            logln(b"[intel-hda] stream: DESE set (descriptor error) - BDL programming is wrong");
+        }
+        if sts & (SD_STS_FIFOE as u8) != 0 {
+            logln(b"[intel-hda] stream: FIFOE set (FIFO error)");
+        }
+        let bcis = sts & (SD_STS_BCIS as u8) != 0;
+        if bcis {
+            mmio.write8(sd_base + SD_REG_STS, SD_STS_BCIS as u8); // 写 1 清
+        }
+
+        if !bcis {
+            // 超时或非 BCIS 中断。若长时间没有任何 BCIS，说明流没在跑。
+            if !got_irq {
+                idle_rounds += 1;
+                if idle_rounds % 30 == 1 {
+                    let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0);
+                    logf(format_args!(
+                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds, LPIB={lpib} fetched={} committed={} underruns={}\n",
+                        st.fetched_total, st.committed_total, st.db.underruns()
+                    ));
+                }
+            }
+            let _ = libsys::yield_now();
+            continue;
+        }
+        idle_rounds = 0;
+
+        // ---- 活性校验：LPIB **必须持续前进**（这是"设备真的在消费"的硬证据）----
+        //
+        // **这里刻意只做能证伪的检查**（S20/S39）。演进过程值得留档：
+        //
+        // 1) 初版：每次 BCIS 用 `LPIB/16384 % 2` 反推"刚播完的条目"，与状态机
+        //    `playing` 比对，不等即报 `desync`。结果**每轮 100% 误报**；
+        //    两轮实测更是互相矛盾（一轮 10/10 相符、另一轮 12/12 相反），
+        //    证明它测的是**竞态**而非正确性：LPIB 是自由计数，而 `playing`
+        //    每轮只推进一格，驱动一旦迟到两者就相差一个随机偏移。
+        //    100% 误报的检查比没有检查更糟——它会训练人忽略日志。
+        //
+        // 2) 二版：改为累计量 `(rotations-1)*CBL + lpib` 与 `rotations*chunk`
+        //    比对"漂移"。但该式**建立在一个无法验证的假设上**：它假定硬件
+        //    恰好完成了 `rotations-1` 整圈 CBL，而这从 LPIB 根本推不出来。
+        //    基于未验证假设的指标不能作为证据，故放弃。
+        //
+        // 3) 现版：只断言**不依赖任何假设**的事实——起流后 LPIB 必须变化。
+        //    DMA 在消费 <=> LPIB 在动。这是充分且可证伪的活性证据；
+        //    至于"播得对不对"，交给数据通路逐字节校验与外部抓取，
+        //    不在这里用一个不可验证的公式去"证明"。
+        let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0) as usize;
+        st.rotations += 1;
+        if st.rotations == 1 {
+            st.first_lpib = lpib;
+            logf(format_args!("[intel-hda] stream: first BCIS, LPIB={lpib} (DMA started)\n"));
+        } else if lpib != st.first_lpib && !st.lpib_advanced {
+            st.lpib_advanced = true;
+            logf(format_args!(
+                "[intel-hda] stream: LPIB advanced {first} -> {lpib} after {} BCIS (DMA is consuming)\n",
+                st.rotations,
+                first = st.first_lpib
+            ));
+        }
+        if !st.lpib_advanced && st.rotations > 8 {
+            logln(b"[intel-hda] stream: LPIB has NOT changed after 8 BCIS - DMA is not consuming (real fault)");
+        }
+        let db_playing = st.db.playing();
+
+        // ---- 按状态机推进：刚播完的就是它认为"正在播"的那一块 ----
+        match st.db.on_complete(db_playing) {
+            Some(intel_hda::RotateAction::Rotate { completed, to_fill, bytes_consumed }) => {
+                let _ = bytes_consumed;
+                // 1. COMMIT：确认**刚播完的那一块**的真实取走量，腾出 ring 空间。
+                //
+                // 提交的是 `chunk_filled[completed]`（该块**真实**从 ring 取到的
+                // 字节数），**不是**块容量——补静音的部分并未取自 ring，提交它
+                // 会超过"已取未提交"水位，内核会正确拒绝（S19）。
+                let real = st.chunk_filled[completed];
+                if real > 0 {
+                    match libsys::audio::commit(real) {
+                        Ok(()) => {
+                            st.committed_total += real as u64;
+                            st.chunk_filled[completed] = 0;
+                        }
+                        // 如实记录，不掩盖、不伪造计数。
+                        Err(e) => logf(format_args!(
+                            "[intel-hda] stream: commit({real}) for chunk {completed} refused: {e:?}\n"
+                        )),
+                    }
+                }
+                // 2. FETCH 填入**接下来要播**的那一块，并记录真实取走量。
+                let w = fill_chunk_from_ring(st.buf_va[to_fill], STREAM_CHUNK_BYTES);
+                st.chunk_filled[to_fill] = w;
+                st.fetched_total += w as u64;
+                if w < STREAM_CHUNK_BYTES {
+                    // 欠载：真实数据没跟上（余下已补静音）。如实计数。
+                    st.db.note_underrun();
+                }
+            }
+            None => {
+                // 未运行或认知错位：状态机拒绝推进。如实记录，绝不猜测续跑。
+                logf(format_args!(
+                    "[intel-hda] stream: rotation refused (LPIB={lpib} db_playing={db_playing}); not advancing\n"
+                ));
+                st.db.note_underrun();
+            }
+        }
+    }
+}
 fn report_pin_caps(mmio: &HdaMmio, cad: u32, nid: u32) {
     use intel_hda::*;
     let raw = codec_verb_ic(mmio, cad, nid, AC_VERB_PARAMETERS, AC_PAR_PIN_CAP).unwrap_or(0);
@@ -784,6 +907,191 @@ fn report_amp_caps(mmio: &HdaMmio, cad: u32, nid: u32) {
         "[intel-hda] R1 amp {nid} AMP_OUT_CAP=0x{raw:08x} offset={} step={:?}dB steps={} mute={}\n",
         amp.has_offset, step_db, amp.num_steps, amp.mute_capable
     ));
+}
+
+
+/// A3：起流并进入中断驱动的双缓冲播放循环（**不返回**）。
+///
+/// 与旧 `start_playback` 的差别：
+///   * 数据来自 ring（`AUDIO_FETCH`），不再是 `fill_sine()` 凭空生成；
+///   * BDL 双缓冲**轮转**，不再是两条覆盖整块、写一次；
+///   * 等 BCIS **中断**，不再是轮询 LPIB；
+///   * 播放中持续 COMMIT，把已播数据从 ring 释放，使写者不被背压卡死。
+///
+/// 返回值类型是 `Result<(), Error>` 而非 `Result<!, Error>`：后者在稳定版
+/// Rust 里 `!` 型参数仍属实验特性。函数**实际**不返回（末尾调 `stream_loop`），
+/// 语义上等价——这一点由 `stream_loop` 的 `-> !` 返回值保证。
+fn start_streaming_playback(
+    uio_id: u64,
+    cad: u32,
+    conv: u32,
+    mmio: &HdaMmio,
+) -> Result<(), Error> {
+    // 1. 声明本进程为 ring 的**消费者**。
+    //
+    // 失败即如实返回：没有消费者就不能 fetch，硬播静音是没有意义的"成功"。
+    libsys::audio::attach()?;
+    logln(b"[intel-hda] A3: attached as PCM consumer (ring -> DMA streaming)");
+
+    // 2. 两块独立的 DMA 缓冲 + 一块 BDL 页。
+    let bdl_va = driver_dma_alloc(4096)?;
+    let bdl_phys = driver_dma_phys(bdl_va)?;
+    let mut buf_va = [0u64; intel_hda::BDL_ENTRIES];
+    let mut buf_phys = [0u64; intel_hda::BDL_ENTRIES];
+    for i in 0..intel_hda::BDL_ENTRIES {
+        buf_va[i] = driver_dma_alloc(STREAM_CHUNK_BYTES as u64)?;
+        buf_phys[i] = driver_dma_phys(buf_va[i])?;
+    }
+    logf(format_args!(
+        "[intel-hda] A3: bdl va={bdl_va:#x} phys={bdl_phys:#x}; buffers {:#x}/{:#x} ({STREAM_CHUNK_BYTES}B each)\n",
+        buf_phys[0], buf_phys[1]
+    ));
+
+    // 3. 写 BDL 两条描述符（各指向一个缓冲，末条置 IOC 以产生 BCIS）。
+    //    BDL 条目 = 16 字节：addr u64 @+0 | len u32 @+8 | flags u32 @+12。
+    for i in 0..intel_hda::BDL_ENTRIES {
+        let off = intel_hda::bdl_entry_offset(i);
+        let v = bdl_va as *mut u8;
+        unsafe {
+            for (k, b) in buf_phys[i].to_le_bytes().iter().enumerate() {
+                core::ptr::write_volatile(v.add(off + k), *b);
+            }
+            for (k, b) in (STREAM_CHUNK_BYTES as u32).to_le_bytes().iter().enumerate() {
+                core::ptr::write_volatile(v.add(off + 8 + k), *b);
+            }
+            // IOC（bit0）置位：播完本条产生中断。两条都置，使每次块完成都有 BCIS。
+            for (k, b) in 1u32.to_le_bytes().iter().enumerate() {
+                core::ptr::write_volatile(v.add(off + 12 + k), *b);
+            }
+        }
+    }
+    unsafe { core::arch::x86_64::_mm_sfence() };
+
+    // 4. 预填两块**再起流**，避免起流瞬间就欠载。
+    let mut st = StreamState {
+        db: intel_hda::DoubleBuffer::new(STREAM_CHUNK_BYTES),
+        buf_va,
+        buf_phys,
+        chunk_filled: [0; intel_hda::BDL_ENTRIES],
+        fetched_total: 0,
+        committed_total: 0,
+        rotations: 0,
+        first_lpib: 0,
+        lpib_advanced: false,
+    };
+    let mut prefill_short = 0;
+    for i in 0..intel_hda::BDL_ENTRIES {
+        let w = fill_chunk_from_ring(buf_va[i], STREAM_CHUNK_BYTES);
+        st.chunk_filled[i] = w;
+        st.fetched_total += w as u64;
+        if w < STREAM_CHUNK_BYTES {
+            prefill_short += 1;
+        }
+    }
+    // **数据通路自证**：DMA 缓冲内容必须与 ring 中内容逐字节一致。
+    //
+    // 这只证明"驱动把数据搬对了"——**不**证明"设备把数据播对了"。
+    // 设备侧需独立证据（QEMU WAV 抓取）。分开报告是为了让断层可定位：
+    // 若此处 OK 而 WAV 不符，问题就在设备/后端，而不在驱动。
+    for i in 0..intel_hda::BDL_ENTRIES {
+        if st.chunk_filled[i] > 0 {
+            let ok = verify_chunk_matches_ring(buf_va[i], st.chunk_filled[i]);
+            logf(format_args!(
+                "[intel-hda] A3 verify chunk{i}: {} bytes, ring==dma: {ok}\n",
+                st.chunk_filled[i]
+            ));
+            dump_dma_head(&alloc::format!("chunk{i}"), buf_va[i], 32);
+        } else {
+            logf(format_args!("[intel-hda] A3 verify chunk{i}: 0 bytes (silence)\n"));
+        }
+    }
+    logf(format_args!(
+        "[intel-hda] A3: prefilled {} bytes into 2 chunks ({} short; short chunks are silence-filled)\n",
+        st.fetched_total, prefill_short
+    ));
+
+    // 5. codec 侧绑定流号 + 格式（格式已由 R1 能力门禁证实受支持）。
+    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_CHANNEL_STREAMID, STREAM_TAG << 4);
+    let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_STREAM_FORMAT, STREAM_FMT);
+    let sfmt = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_STREAM_FORMAT, 0).unwrap_or(0);
+    let sconv = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_CONV, 0).unwrap_or(0);
+    let fmt_ok = sfmt as u32 == STREAM_FMT;
+    let conv_ok = (sconv as u32) >> 4 == STREAM_TAG;
+    logf(format_args!(
+        "[intel-hda] A3: codec conv {conv} fmt=0x{sfmt:04x} (want {STREAM_FMT:#06x}, ok={fmt_ok}) conv=0x{sconv:04x} (tag ok={conv_ok})\n"
+    ));
+    if !fmt_ok || !conv_ok {
+        logln(b"[intel-hda] A3: codec did not accept stream binding - refusing to start DMA");
+        return Err(Error::NotSupported);
+    }
+
+    // 6. 位置缓冲（控制器级，须在起流前编程）。
+    let posv = driver_dma_alloc(4096)?;
+    let posphys = driver_dma_phys(posv)?;
+    for i in 0..4096u64 { unsafe { core::ptr::write_volatile((posv as *mut u8).add(i as usize), 0u8) }; }
+    mmio.write32(REG_DPLBASE, (posphys as u32) | 1);
+    mmio.write32(REG_DPUBASE, (posphys >> 32) as u32);
+
+    // 7. 流描述符：SRST 握手 -> CBL/LVI/FMT/BDL -> 中断使能 -> RUN。
+    let (stream_idx, sd_base) = hda_out_stream_location(mmio)?;
+    mmio.write32(sd_base + SD_REG_CTL, SD_CTL_STREAM_RESET);
+    let mut srst_ok = false;
+    for _ in 0..100_000u32 {
+        if mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0) & SD_CTL_STREAM_RESET != 0 {
+            srst_ok = true;
+            break;
+        }
+        let _ = yield_now();
+    }
+    mmio.write32(sd_base + SD_REG_CTL, 0);
+    let mut srst_clr = false;
+    for _ in 0..100_000u32 {
+        if mmio.read32(sd_base + SD_REG_CTL).unwrap_or(1) & SD_CTL_STREAM_RESET == 0 {
+            srst_clr = true;
+            break;
+        }
+        let _ = yield_now();
+    }
+    logf(format_args!("[intel-hda] A3: SRST set_ack={srst_ok} clr_ack={srst_clr} idx={stream_idx} base={sd_base:#x}\n"));
+
+    mmio.write32(sd_base + SD_REG_BDLPL, (bdl_phys & 0xffff_ffff) as u32);
+    mmio.write32(sd_base + SD_REG_BDLPU, (bdl_phys >> 32) as u32);
+    mmio.write32(sd_base + SD_REG_CBL, (STREAM_CHUNK_BYTES * intel_hda::BDL_ENTRIES) as u32);
+    mmio.write16(sd_base + SD_REG_LVI, (intel_hda::BDL_ENTRIES - 1) as u16);
+    mmio.write16(sd_base + SD_REG_FMT, STREAM_FMT as u16);
+    // **中断使能**：不置 IE，BCIS 不会变成设备中断，A3 会永远等不到。
+    mmio.write8(sd_base + SD_REG_ICS, SD_ICS_IE as u8);
+    let ics_rb = mmio.read8(sd_base + SD_REG_ICS).unwrap_or(0);
+    logf(format_args!("[intel-hda] A3: ICS={ics_rb:#04x} (IE must be set for BCIS interrupts)\n"));
+
+    // 回读描述符寄存器，确认控制器真的收下了。
+    let rdbdlpl = mmio.read32(sd_base + SD_REG_BDLPL).unwrap_or(0);
+    let rdcbl = mmio.read32(sd_base + SD_REG_CBL).unwrap_or(0);
+    let rdlvi = mmio.read16(sd_base + SD_REG_LVI).unwrap_or(0);
+    let rdfmt = mmio.read16(sd_base + SD_REG_FMT).unwrap_or(0);
+    let desc_ok = rdbdlpl == (bdl_phys & 0xffff_ffff) as u32
+        && rdcbl == (STREAM_CHUNK_BYTES * intel_hda::BDL_ENTRIES) as u32
+        && rdlvi == (intel_hda::BDL_ENTRIES - 1) as u16
+        && rdfmt == STREAM_FMT as u16;
+    logf(format_args!(
+        "[intel-hda] A3: SD rb BDLPL={rdbdlpl:#010x} CBL={rdcbl:#x} LVI={rdlvi} FMT={rdfmt:#06x} desc_ok={desc_ok}\n"
+    ));
+
+    // 8. 起流。
+    mmio.write32(
+        sd_base + SD_REG_CTL,
+        ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK) | SD_CTL_DMA_START,
+    );
+    st.db.mark_running();
+    let ctl_rb = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
+    logf(format_args!(
+        "[intel-hda] A3: stream RUN: CTL={ctl_rb:#010x} (tag {} run {}) - entering IRQ-driven loop\n",
+        (ctl_rb & SD_CTL_TAG_MASK) >> SD_CTL_TAG_SHIFT,
+        (ctl_rb & SD_CTL_DMA_START) != 0
+    ));
+
+    // 9. 进入中断驱动的双缓冲轮转循环（不返回）。
+    stream_loop(uio_id, mmio, sd_base, st)
 }
 
 fn run() -> Result<(), Error> {
@@ -921,10 +1229,16 @@ fn run() -> Result<(), Error> {
             logf(format_args!("[intel-hda] format gate REFUSED playback: {reason}\n"));
             logln(b"[intel-hda] not commanding an unsupported format (would yield silence/noise silently)");
         } else {
-            logf(format_args!("[intel-hda] format gate passed ({reason}); starting PCM playback\n"));
-            match start_playback(play_cad, conv, &mmio) {
-                Ok((_va, adv)) => logf(format_args!("[intel-hda] playback started, DMA advanced={adv}\n")),
-                Err(e) => logf(format_args!("[intel-hda] playback failed: {e:?}\n")),
+            logf(format_args!("[intel-hda] format gate passed ({reason})\n"));
+            // A3：流式播放（ring -> 双缓冲 DMA -> 中断轮转）。
+            //
+            // 这是**不返回**的调用：进入后本进程成为常驻音频消费者。
+            // 旧的一次性 `start_playback`（fill_sine + 覆盖整块 BDL + 轮询）
+            // 已不再使用——它生成的是凭空的正弦，不是真实数据源，
+            // 因此无法证明"写进去的字节被设备播出来了"。
+            if let Err(e) = start_streaming_playback(uio_id, play_cad, conv, &mmio) {
+                logf(format_args!("[intel-hda] streaming playback not started: {e:?}\n"));
+                logln(b"[intel-hda] driver stays resident WITHOUT audio (honest: not claiming playback)");
             }
         }
     } else {
