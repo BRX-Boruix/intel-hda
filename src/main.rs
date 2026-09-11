@@ -662,6 +662,33 @@ struct StreamState {
 ///   ring 里对不对？→ DMA 缓冲里对不对？→ 设备播出来对不对？
 /// 只在驱动侧读回 DMA 缓冲，才能把"驱动搬错了"与"设备/后端播错了"分开。
 /// 否则只能猜，那等于没有诊断。
+/// How many BCIS rotations between steady-state PCM samples.
+///
+/// Each rotation is one buffer period (CBL = 0x8000 bytes = 32768 frames, about
+/// 0.68s at 48kHz). Sampling every 4 rotations therefore gives a reading roughly
+/// every 2.7s: frequent enough to see a volume change take effect, sparse enough
+/// not to flood the log over a long run.
+const SAMPLE_EVERY_ROTATIONS: usize = 4;
+
+/// Dump the first `n` signed 16-bit samples of a DMA buffer, in decimal.
+///
+/// Decimal rather than hex here on purpose: these are read to judge AMPLITUDE, and
+/// amplitude is far easier to compare as `8191 -> 4095 -> 2047` than as `1fff ->
+/// 0fff -> 07ff`. The hex dumps elsewhere exist for byte-level pattern matching,
+/// which is a different job.
+fn dump_dma_samples(tag: &str, va: u64, n: usize) {
+    logf(format_args!("[intel-hda] {tag}: "));
+    let mut i = 0usize;
+    while i < n {
+        let lo = unsafe { core::ptr::read_volatile((va as *const u8).add(i * 2)) } as u16;
+        let hi = unsafe { core::ptr::read_volatile((va as *const u8).add(i * 2 + 1)) } as u16;
+        let s = (lo | (hi << 8)) as i16;
+        logf(format_args!("{s} "));
+        i += 1;
+    }
+    logln(b"| s16 x8");
+}
+
 fn dump_dma_head(tag: &str, va: u64, n: usize) {
     let p = va as *const u8;
     logf(format_args!("[intel-hda] A3 dump {tag} first {n} bytes:\n"));
@@ -835,6 +862,27 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
         }
         if !st.lpib_advanced && st.rotations > 8 {
             logln(b"[intel-hda] stream: LPIB has NOT changed after 8 BCIS - DMA is not consuming (real fault)");
+        }
+
+        // ---- 周期性采样正在播放的 PCM（M4 新增）----
+        //
+        // **为何需要它**：原实现只在启动时 dump 一次 DMA 缓冲，那时生产者
+        // 往往还没来得及供数，看到的多是静音或首块——**无法观测稳态行为**。
+        // 而 M4 要验证"音量改变是平滑斜坡而非阶跃"，这个现象只存在于稳态。
+        // 没有稳态观测手段，M4 就只能靠"代码看起来对"来声称完成，那是伪证据。
+        //
+        // 采样的是**当前正在播放**的那块（`db_playing` 对应的缓冲），
+        // 即此刻真正送往 codec 的数据。
+        if st.rotations % SAMPLE_EVERY_ROTATIONS as u64 == 0 {
+            let playing = st.db.playing();
+            let va = st.buf_va[playing];
+            let filled = st.chunk_filled[playing];
+            if filled >= 4 {
+                // 只取前 8 个 s16 样本（4 帧立体声），足以读出当前幅度；
+                // 采样多了会刷屏，而 M4 关心的是**幅度随时间的变化**，
+                // 不是每一帧的内容。
+                dump_dma_samples(&alloc::format!("M4 rot{}", st.rotations), va, 8);
+            }
         }
         let db_playing = st.db.playing();
 
