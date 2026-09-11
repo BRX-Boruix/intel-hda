@@ -1,0 +1,769 @@
+//! BORUIX `intel-hda` 纯逻辑层：codec 能力位图的**解码**。
+//!
+//! **为何单独成库**（S23/S29）：能力位图的解码是**纯函数**——输入是一个
+//! `u32` 响应，输出是结构化能力。把它与 MMIO/CORB 的 I/O 分开，就能在
+//! **没有设备**的情况下穷举验证位域解码是否正确。若混在 `main.rs` 里，
+//! 唯一的验证手段就是"在 QEMU 上跑一遍看打印对不对"——那既慢又无法覆盖
+//! 边界（比如"位宽编码 5"这种设备不会回的值）。
+//!
+//! 位域定义来自 Intel HDA 规范 §7.3.4（参数响应格式）。每一处都在代码里
+//! 标注了位区间，测试逐位验证。
+
+#![no_std]
+
+// ---------- AC_PAR_PCM (0x0a)：支持的采样率 / 位宽 / 声道数 ----------
+
+/// 采样率位图的位数（规范 §7.3.4.7：bit0..bit15）。
+pub const PCM_RATE_BITS: u32 = 16;
+
+/// 采样率位图 bit0..bit7 对应的频率（Hz）——**基础速率**。
+///
+/// 规范：bit0=8kHz，此后每个 bit 是前一个的 2 倍（8/11.025/16/22.05/32/44.1/48/88.2）。
+/// 注意 bit1 与 bit3 是 11.025k/22.05k 系列（**不是** 16k 的倍数），
+/// 故不能简单用 `8000 << n` 计算。
+pub const PCM_BASE_RATES: [u32; 8] = [
+    8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200,
+];
+
+/// 采样率位图 bit8 起对应的**倍频**速率（bit8=176.4k, bit9=192k, ...）。
+pub const PCM_HIGH_RATES: [u32; 8] = [
+    176400, 192000, 384000, 0, 0, 0, 0, 0,
+];
+
+/// `AC_PAR_PCM` 解码结果。
+///
+/// **重要（本字段集经实测修正）**：初版把 bit16..18 当作"位宽编码"、把
+/// bit20..22 当作"声道数-1"。**两者都错**。实测证据（QEMU `hda-output`
+/// node1/node2 同回 `0x000201fc`，而该设备是 16 位**立体声** DAC）：
+///
+/// - 若按编码解：`(0x000201fc>>16)&7 = 2` → "20 位"，与设备实际能力矛盾；
+/// - 若按**位图**解：`(0x000201fc>>16)&0x1f = 0x02` → bit1 置位 → 16 位，吻合。
+///
+/// 故 bit16..20 是**每位一种位宽的位图**（规范中的 `AC_SUPPCM_BITS_*` 即
+/// `1<<16` / `2<<16` / `4<<16` / `8<<16` / `16<<16`），不是 3 位编码。
+///
+/// 且 `AC_PAR_PCM` **不含声道数字段**：声道能力来自 widget 自身的
+/// `AC_PAR_AUDIO_WIDGET_CAP` bit0（stereo）——node2 的 cap=`0x1d` bit0=1，
+/// 正是立体声。初版的 `max_channels` 字段是**凭空发明的**，已删除。
+///
+/// 这个错误由 R1 自身的能力门禁**当场拒绝起流**而暴露（此前驱动从不查询，
+/// 故从未暴露）。留此详细注记，因为"位图 vs 编码"是 HDA 编程的经典陷阱。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmCaps {
+    /// 原始位图（bit0..bit15 = 支持的采样率集合）。
+    pub rate_mask: u32,
+    /// 位宽支持位图（bit16..20，每位一种位宽）。
+    pub bits_mask: u32,
+}
+
+/// 位宽位图 bit0..4 对应的位深。
+///
+/// 取自规范 `AC_SUPPCM_BITS_*` 的位位置：8/16/20/24/32 位分别占 bit16..20，
+/// 即相对 bit16 的 bit0..4。
+pub const PCM_BITS_BITMAP: [u32; 5] = [8, 16, 20, 24, 32];
+
+/// 解码 `AC_PAR_PCM` 响应。
+///
+/// 位域：bit0..15 = 采样率位图；bit16..20 = 位宽位图。
+pub fn decode_pcm_caps(resp: u32) -> PcmCaps {
+    PcmCaps {
+        rate_mask: resp & 0xffff,
+        bits_mask: (resp >> 16) & 0x1f,
+    }
+}
+
+/// 位深 → 其在 `bits_mask` 中的位号；不在表中返回 `None`。
+pub fn depth_to_bits_bit(depth: u32) -> Option<u32> {
+    for (i, d) in PCM_BITS_BITMAP.iter().enumerate() {
+        if *d == depth {
+            return Some(i as u32);
+        }
+    }
+    None
+}
+
+/// 该位图是否声明支持给定位深。
+pub fn pcm_supports_depth(caps: &PcmCaps, depth: u32) -> bool {
+    match depth_to_bits_bit(depth) {
+        Some(b) => caps.bits_mask & (1 << b) != 0,
+        None => false,
+    }
+}
+
+/// 该位图是否声明支持给定采样率。
+pub fn pcm_supports_rate(caps: &PcmCaps, rate: u32) -> bool {
+    match rate_to_bit(rate) {
+        Some(b) => caps.rate_mask & (1 << b) != 0,
+        None => false,
+    }
+}
+
+/// 采样率 → 位图位号；不在表中返回 `None`。
+pub fn rate_to_bit(rate: u32) -> Option<u32> {
+    for (i, r) in PCM_BASE_RATES.iter().enumerate() {
+        if *r == rate {
+            return Some(i as u32);
+        }
+    }
+    for (i, r) in PCM_HIGH_RATES.iter().enumerate() {
+        if *r == rate && *r != 0 {
+            return Some(8 + i as u32);
+        }
+    }
+    None
+}
+
+// ---------- AC_PAR_STREAM (0x0b)：支持的流格式 ----------
+
+/// `AC_PAR_STREAM` 解码结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCaps {
+    /// bit0：支持 PCM。
+    pub pcm: bool,
+    /// bit1：支持 AC3。
+    pub ac3: bool,
+    /// bit2：支持 float32。
+    pub float32: bool,
+    /// bit3：支持双向（bidirectional）。
+    pub bidir: bool,
+    /// byte1：最小速率（单位 8kHz 的倍数，0 表示未声明）。
+    pub rate_min_mult: u32,
+    /// byte2：最大速率（单位 8kHz 的倍数，0 表示未声明）。
+    pub rate_max_mult: u32,
+}
+
+/// 解码 `AC_PAR_STREAM` 响应（规范 §7.3.4.8）。
+///
+/// 位域：bit0=PCM、bit1=AC3、bit2=float32、bit3=bidir；byte1=最小速率倍数、
+/// byte2=最大速率倍数（以 8kHz 为单位）。
+pub fn decode_stream_caps(resp: u32) -> StreamCaps {
+    StreamCaps {
+        pcm: resp & 1 != 0,
+        ac3: resp & 2 != 0,
+        float32: resp & 4 != 0,
+        bidir: resp & 8 != 0,
+        rate_min_mult: (resp >> 8) & 0xff,
+        rate_max_mult: (resp >> 16) & 0xff,
+    }
+}
+
+// ---------- AC_PAR_CONNLIST_LEN (0x0e)：连接列表长度 ----------
+
+/// 解码 `AC_PAR_CONNLIST_LEN` 响应（规范 §7.3.4.10）。
+///
+/// 位域：bit0..6 = 连接项条数；bit7 = 是否为**短格式**（short form）。
+///
+/// **S19 边界**：条数上限 127（7 位）。bit7 是短格式标志，**不参与**条数计算
+/// ——把它算进长度是经典错误，会让后续 `GET_CONNECT_LIST` 多读一个字。
+pub fn decode_connlist_len(resp: u32) -> (u32, bool) {
+    (resp & 0x7f, resp & 0x80 != 0)
+}
+
+// ---------- AC_PAR_PIN_CAP (0x0c)：引脚能力 ----------
+
+/// `AC_PAR_PIN_CAP` 解码结果（只保留路由求解用得上的位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinCaps {
+    /// bit3：可作输出（OUT_CAP）——**路由求解筛引脚的主判据**。
+    pub out_capable: bool,
+    /// bit4：可作输入（IN_CAP）。
+    pub in_capable: bool,
+    /// bit1：耳机（HP）。
+    pub headphone: bool,
+    /// bit2：输出存在检测感知。
+    pub presence_detect: bool,
+    /// bit0：阻抗感知（impedance sense）。
+    pub impedance_sense: bool,
+    /// bit6：是否存在输入/输出平衡（balanced I/O）。
+    pub balanced_io: bool,
+    /// bit7：是否支持 `AC_VERB_SET_HDMI`（HDMI）。
+    pub hdmi: bool,
+    /// bit12：是否存在 VREF 控制。
+    pub vref_control: bool,
+    /// bit5：是否存在 EAPD 控制（**真机功放必需**）。
+    pub eapd_capable: bool,
+}
+
+/// 解码 `AC_PAR_PIN_CAP` 响应（规范 §7.3.4.9）。
+pub fn decode_pin_caps(resp: u32) -> PinCaps {
+    PinCaps {
+        out_capable: resp & (1 << 3) != 0,
+        in_capable: resp & (1 << 4) != 0,
+        headphone: resp & (1 << 1) != 0,
+        presence_detect: resp & (1 << 2) != 0,
+        impedance_sense: resp & (1 << 0) != 0,
+        balanced_io: resp & (1 << 6) != 0,
+        hdmi: resp & (1 << 7) != 0,
+        vref_control: resp & (1 << 12) != 0,
+        eapd_capable: resp & (1 << 5) != 0,
+    }
+}
+
+// ---------- AC_PAR_AMP_OUT_CAP (0x12)：输出放大器能力 ----------
+
+/// 输出放大器能力（规范 §7.3.4.14）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmpOutCaps {
+    /// bit0：存在偏移（offset）。
+    pub has_offset: bool,
+    /// bit1..2：步长编码（0=1dB, 1=2dB, 2=4dB, 3=保留）。
+    pub step_code: u32,
+    /// bit3..6：可调步数。
+    pub num_steps: u32,
+    /// bit7：支持静音。
+    pub mute_capable: bool,
+    /// bit8..12：输入放大器能力（此处不展开，保留原始位）。
+    pub input_amp_raw: u32,
+}
+
+/// 解码 `AC_PAR_AMP_OUT_CAP` 响应。
+///
+/// **S16 关键**：本字段为 0 时，表示**输出放大器能力未声明**
+/// （QEMU 非 mixer 版即 `QEMU_HDA_AMP_NONE`）。此时驱动**不得**假设"能调音量"
+/// 而去执行 `SET_AMP_GAIN_MUTE`——那是在对未声明的能力下命令。
+pub fn decode_amp_out_caps(resp: u32) -> AmpOutCaps {
+    AmpOutCaps {
+        has_offset: resp & 1 != 0,
+        step_code: (resp >> 1) & 0x3,
+        num_steps: (resp >> 3) & 0xf,
+        mute_capable: resp & (1 << 7) != 0,
+        input_amp_raw: resp & 0xf00,
+    }
+}
+
+/// 步长编码 → dB。保留值（3）返回 `None`（不猜）。
+pub fn amp_step_to_db(code: u32) -> Option<u32> {
+    match code {
+        0 => Some(1),
+        1 => Some(2),
+        2 => Some(4),
+        _ => None,
+    }
+}
+
+/// 该放大器能力是否为"未声明"（全零）。
+pub fn amp_caps_undeclared(caps: &AmpOutCaps) -> bool {
+    !caps.has_offset
+        && caps.step_code == 0
+        && caps.num_steps == 0
+        && !caps.mute_capable
+        && caps.input_amp_raw == 0
+}
+
+// ---------- widget 能力（AC_PAR_AUDIO_WIDGET_CAP, 0x09）----------
+
+/// 音频 widget 能力解码（规范 §7.3.4.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidgetCaps {
+    /// bit20..23：widget 类型。
+    pub widget_type: u32,
+    /// bit0：支持立体声（channel count > 1）。
+    pub stereo: bool,
+    /// bit8：有连接列表。
+    pub has_connlist: bool,
+    /// bit9：有输入放大器。
+    pub in_amp: bool,
+    /// bit10：有输出放大器。
+    pub out_amp: bool,
+    /// bit11：有 3D 定位控制。
+    pub amp_override: bool,
+    /// bit1：是否有 `SET_CONVERTER_FORMAT` 覆盖能力。
+    pub format_override: bool,
+    /// bit2：是否有 `SET_AMP_GAIN_MUTE` 覆盖能力。
+    pub amp_param_override: bool,
+}
+
+/// widget 类型码（规范 §7.3.4.6，bit20..23）。
+pub const WIDGET_AUDIO_OUTPUT: u32 = 0x0;
+pub const WIDGET_AUDIO_INPUT: u32 = 0x1;
+pub const WIDGET_AUDIO_MIXER: u32 = 0x2;
+pub const WIDGET_AUDIO_SELECTOR: u32 = 0x3;
+pub const WIDGET_PIN_COMPLEX: u32 = 0x4;
+pub const WIDGET_POWER: u32 = 0x5;
+pub const WIDGET_VOLUME_KNOB: u32 = 0x6;
+pub const WIDGET_BEEP: u32 = 0x7;
+
+/// 解码 `AC_PAR_AUDIO_WIDGET_CAP` 响应。
+pub fn decode_widget_caps(resp: u32) -> WidgetCaps {
+    WidgetCaps {
+        widget_type: (resp >> 20) & 0xf,
+        stereo: resp & (1 << 0) != 0,
+        has_connlist: resp & (1 << 8) != 0,
+        in_amp: resp & (1 << 9) != 0,
+        out_amp: resp & (1 << 10) != 0,
+        amp_override: resp & (1 << 11) != 0,
+        format_override: resp & (1 << 1) != 0,
+        amp_param_override: resp & (1 << 2) != 0,
+    }
+}
+
+/// widget 类型名（用于日志；未知类型如实回报 `"UNKNOWN"` 而非猜一个名字）。
+pub fn widget_type_name(t: u32) -> &'static str {
+    match t {
+        WIDGET_AUDIO_OUTPUT => "Audio Output",
+        WIDGET_AUDIO_INPUT => "Audio Input",
+        WIDGET_AUDIO_MIXER => "Audio Mixer",
+        WIDGET_AUDIO_SELECTOR => "Audio Selector",
+        WIDGET_PIN_COMPLEX => "Pin Complex",
+        WIDGET_POWER => "Power Widget",
+        WIDGET_VOLUME_KNOB => "Volume Knob",
+        WIDGET_BEEP => "Beep Generator",
+        _ => "UNKNOWN",
+    }
+}
+// ---------- R1：AC_FMT 音频格式字（规范 §3.7.1）----------
+//
+// 放在 lib（纯逻辑）而非 main（I/O）：格式字是**位打包**，编码错一位设备就按
+// 错误格式解码 -> 输出噪声而非报错。这种错误必须能被穷举测试，不能只靠"在
+// QEMU 上听一下"。
+
+/// AC_FMT 采样率编码（规范 §3.7.1.2）。
+pub const FMT_RATE_CODE_48K: u32 = 0;
+pub const FMT_RATE_CODE_44K1: u32 = 1;
+pub const FMT_RATE_CODE_32K: u32 = 2;
+pub const FMT_RATE_CODE_22K05: u32 = 3;
+pub const FMT_RATE_CODE_16K: u32 = 4;
+pub const FMT_RATE_CODE_11K025: u32 = 5;
+pub const FMT_RATE_CODE_8K: u32 = 6;
+
+/// AC_FMT 位宽编码。
+pub const FMT_BITS_CODE_8: u32 = 0;
+pub const FMT_BITS_CODE_16: u32 = 1;
+pub const FMT_BITS_CODE_20: u32 = 2;
+pub const FMT_BITS_CODE_24: u32 = 3;
+pub const FMT_BITS_CODE_32: u32 = 4;
+
+/// AC_FMT 倍频编码。
+pub const FMT_MULT_X1: u32 = 0;
+pub const FMT_MULT_X2: u32 = 1;
+pub const FMT_MULT_X4: u32 = 2;
+
+/// 由命名字段**算出**格式字。
+///
+/// 位布局：通道数-1 @bit0..3 | 位宽编码 @bit4..6 | 采样率编码 @bit8..10 |
+/// 倍频编码 @bit11..13。bit7/bit14/bit15 为保留/流类型，本函数写 0（PCM）。
+pub const fn make_format_word(channels: u32, bits_code: u32, rate_code: u32, mult_code: u32) -> u32 {
+    ((channels - 1) & 0xf)
+        | ((bits_code & 0x7) << 4)
+        | ((rate_code & 0x7) << 8)
+        | ((mult_code & 0x3) << 11)
+}
+
+/// 解析格式字回各字段（用于回读校验——设备返回的格式字须与原值一致）。
+pub const fn parse_format_word(w: u32) -> (u32, u32, u32, u32) {
+    (
+        (w & 0xf) + 1,
+        (w >> 4) & 0x7,
+        (w >> 8) & 0x7,
+        (w >> 11) & 0x3,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ================= AC_PAR_PCM 解码 =================
+
+    #[test]
+    fn pcm_decode_splits_rate_and_bits_fields() {
+        // 位域互不重叠：rate_mask @bit0..15，bits_mask @bit16..20。
+        let resp = 0x0001u32 | (1 << 16);
+        let c = decode_pcm_caps(resp);
+        assert_eq!(c.rate_mask, 0x0001);
+        assert_eq!(c.bits_mask, 0x01);
+    }
+
+    #[test]
+    fn pcm_real_qemu_response_decodes_to_16bit_stereo_dac() {
+        // **本测试直接来自实测**：QEMU `hda-output` 的 node1/node2 都回
+        // `0x000201fc`，而该设备是 16 位立体声 DAC。这是修正解码器的
+        // 原始证据——初版按"3 位编码"解出 20 位，与设备实际能力矛盾。
+        let c = decode_pcm_caps(0x000201fc);
+        assert_eq!(c.rate_mask, 0x01fc, "速率位图取低 16 位");
+        assert_eq!(c.bits_mask, 0x02, "bit17 置位 = 位图 bit1");
+        assert!(pcm_supports_depth(&c, 16), "实测值必须解出 16 位支持");
+        assert!(!pcm_supports_depth(&c, 8), "未置位不得判为支持");
+        assert!(!pcm_supports_depth(&c, 20), "未置位不得判为支持");
+        assert!(!pcm_supports_depth(&c, 24));
+        assert!(!pcm_supports_depth(&c, 32));
+        // 速率：0x01fc = bit2..8 -> 16k/22.05k/32k/44.1k/48k/88.2k/176.4k
+        assert!(pcm_supports_rate(&c, 48000), "实测值必须解出 48kHz 支持");
+        assert!(pcm_supports_rate(&c, 44100));
+        assert!(!pcm_supports_rate(&c, 8000), "bit0 未置位，8kHz 不支持");
+        assert!(!pcm_supports_rate(&c, 11025), "bit1 未置位，11.025kHz 不支持");
+    }
+
+    #[test]
+    fn pcm_bits_mask_is_a_bitmap_not_a_code() {
+        // 这是本次修正的**核心断言**：若把 bit16..20 当 3 位编码，
+        // 值 0x02 会解出"20 位"；作为位图则解出"16 位"。
+        // 用"同时支持 16 与 24 位"的值把两种解释区分开：
+        //   位图解释：bits_mask = 0b01010 -> 16 位与 24 位都支持
+        //   编码解释：bit16..18 = 0b010 = 2 -> 只有"20 位"（错的）
+        let both = (1 << 17) | (1 << 19);
+        let c = decode_pcm_caps(both);
+        assert_eq!(c.bits_mask, 0b01010);
+        assert!(pcm_supports_depth(&c, 16), "位图 bit1 = 16 位");
+        assert!(pcm_supports_depth(&c, 24), "位图 bit3 = 24 位");
+        assert!(!pcm_supports_depth(&c, 20), "编码解释会误判 20 位；位图正确排除");
+    }
+
+    #[test]
+    fn pcm_rate_mask_does_not_leak_into_bits_mask() {
+        // S19 边界：rate_mask 全 1 时不得污染 bits_mask。
+        let c = decode_pcm_caps(0x0000_ffff);
+        assert_eq!(c.rate_mask, 0xffff);
+        assert_eq!(c.bits_mask, 0, "全 1 的 rate_mask 不得溢出到位宽位图");
+    }
+
+    #[test]
+    fn pcm_bits_mask_does_not_leak_into_rate_mask() {
+        let c = decode_pcm_caps(0x001f_0000);
+        assert_eq!(c.rate_mask, 0, "位宽位图不得渗入 rate_mask");
+        assert_eq!(c.bits_mask, 0x1f);
+    }
+
+    #[test]
+    fn pcm_bits_above_bit20_are_ignored() {
+        // bit21..31 在该响应中未定义；置位不得改变解码结果。
+        let base = decode_pcm_caps(0x0001_0001);
+        let with_junk = decode_pcm_caps(0x0001_0001 | 0xffe0_0000);
+        assert_eq!(base, with_junk, "bit21+ 不得影响解码");
+    }
+
+    #[test]
+    fn depth_to_bits_bit_maps_per_spec_and_refuses_unknown() {
+        assert_eq!(depth_to_bits_bit(8), Some(0));
+        assert_eq!(depth_to_bits_bit(16), Some(1));
+        assert_eq!(depth_to_bits_bit(20), Some(2));
+        assert_eq!(depth_to_bits_bit(24), Some(3));
+        assert_eq!(depth_to_bits_bit(32), Some(4));
+        // 非规范位深如实返回 None，不近似到相邻值。
+        assert_eq!(depth_to_bits_bit(12), None, "非规范位深不得近似匹配");
+        assert_eq!(depth_to_bits_bit(0), None);
+    }
+
+    #[test]
+    fn rate_to_bit_covers_base_and_high_tables() {
+        assert_eq!(rate_to_bit(8000), Some(0));
+        assert_eq!(rate_to_bit(44100), Some(5));
+        assert_eq!(rate_to_bit(48000), Some(6));
+        assert_eq!(rate_to_bit(88200), Some(7));
+        assert_eq!(rate_to_bit(176400), Some(8));
+        assert_eq!(rate_to_bit(192000), Some(9));
+        // 非标准速率（如 44000）不在表中 -> None（不近似到 44100）。
+        assert_eq!(rate_to_bit(44000), None, "非标准速率不得近似匹配");
+        assert_eq!(rate_to_bit(0), None);
+    }
+
+    #[test]
+    fn pcm_supports_rate_uses_the_real_bitmap() {
+        // QEMU hda-duplex 的典型响应：44.1k(bit5) + 48k(bit6)。
+        let c = decode_pcm_caps((1 << 5) | (1 << 6));
+        assert!(pcm_supports_rate(&c, 44100));
+        assert!(pcm_supports_rate(&c, 48000));
+        assert!(!pcm_supports_rate(&c, 8000), "未置位的速率必须判为不支持");
+        assert!(!pcm_supports_rate(&c, 44000), "非标准速率必须判为不支持");
+    }
+
+    #[test]
+    fn pcm_zero_response_supports_nothing() {
+        // 设备返回 0（无响应/未实现）时，必须如实表示"什么都不支持"，
+        // 绝不能因为"0 看起来像默认值"而给出一组默认能力。
+        let c = decode_pcm_caps(0);
+        assert_eq!(c.rate_mask, 0);
+        assert!(!pcm_supports_rate(&c, 48000));
+    }
+    // ================= AC_PAR_STREAM 解码 =================
+
+    #[test]
+    fn stream_decode_reads_each_format_bit_independently() {
+        // 逐位验证：每个格式位单独置位只影响对应的那个布尔。
+        let pcm = decode_stream_caps(1);
+        assert!(pcm.pcm && !pcm.ac3 && !pcm.float32 && !pcm.bidir);
+        let ac3 = decode_stream_caps(2);
+        assert!(!ac3.pcm && ac3.ac3 && !ac3.float32 && !ac3.bidir);
+        let f32c = decode_stream_caps(4);
+        assert!(!f32c.pcm && !f32c.ac3 && f32c.float32 && !f32c.bidir);
+        let bd = decode_stream_caps(8);
+        assert!(!bd.pcm && !bd.ac3 && !bd.float32 && bd.bidir);
+    }
+
+    #[test]
+    fn stream_rate_bounds_are_separate_bytes() {
+        // byte1 = 最小速率倍数，byte2 = 最大速率倍数。
+        let c = decode_stream_caps((6 << 8) | (12 << 16));
+        assert_eq!(c.rate_min_mult, 6, "最小速率倍数取 byte1");
+        assert_eq!(c.rate_max_mult, 12, "最大速率倍数取 byte2");
+        assert!(!c.pcm, "速率字段不得污染格式位");
+    }
+
+    #[test]
+    fn stream_format_bits_do_not_leak_into_rate_fields() {
+        // S19 边界：低 4 位全置位时，速率字段必须仍为 0。
+        let c = decode_stream_caps(0xf);
+        assert_eq!(c.rate_min_mult, 0);
+        assert_eq!(c.rate_max_mult, 0);
+    }
+
+    // ================= AC_PAR_CONNLIST_LEN 解码 =================
+
+    #[test]
+    fn connlist_len_excludes_the_short_form_flag() {
+        // S19 边界（**本项最易错**）：bit7 是短格式标志，不参与条数。
+        // 若把它算进长度，后续 GET_CONNECT_LIST 会多读一个字，
+        // 可能把长度字段本身当成一个连接项。
+        assert_eq!(decode_connlist_len(0x00), (0, false));
+        assert_eq!(decode_connlist_len(0x01), (1, false));
+        assert_eq!(decode_connlist_len(0x7f), (127, false), "7 位条数上限 127");
+        assert_eq!(decode_connlist_len(0x80), (0, true), "bit7 单独置位 -> 短格式，条数仍 0");
+        assert_eq!(decode_connlist_len(0xff), (127, true), "bit7 不得让条数变成 255");
+    }
+
+    #[test]
+    fn connlist_len_ignores_bits_above_7() {
+        // bit8..31 在该响应中未定义；置位不得改变结果。
+        // 注意 bit7（0x80）**属于**短格式标志，故高位掩码必须含它才算"above 7 不干扰"。
+        // 初版这里写成 0xffff_ff00（不含 bit7），测出来的 short_form=false 是**正确的**
+        // ——错的是断言。留此注记以免后人重复踩坑。
+        assert_eq!(decode_connlist_len(0xffff_ff80 | 3), (3, true));
+        // 纯 bit8..31 置位（bit7 为 0）时，短格式标志必须为 false。
+        assert_eq!(decode_connlist_len(0xffff_ff00 | 3), (3, false));
+    }
+
+    // ================= AC_PAR_PIN_CAP 解码 =================
+
+    #[test]
+    fn pin_out_capable_is_bit3() {
+        // 路由求解的主判据：筛"可作输出"的引脚。位号必须精确。
+        assert!(decode_pin_caps(1 << 3).out_capable, "OUT_CAP 是 bit3");
+        assert!(!decode_pin_caps(1 << 4).out_capable, "bit4 是 IN_CAP，不是 OUT_CAP");
+        assert!(!decode_pin_caps(0).out_capable);
+    }
+
+    #[test]
+    fn pin_in_capable_is_bit4_and_independent() {
+        let c = decode_pin_caps(1 << 4);
+        assert!(c.in_capable);
+        assert!(!c.out_capable, "输入能力不得被误判为输出能力");
+    }
+
+    #[test]
+    fn pin_eapd_is_bit5() {
+        // 真机功放必需：EAPD 能力位错一位会导致"真机静音但 QEMU 正常"。
+        assert!(decode_pin_caps(1 << 5).eapd_capable, "EAPD 是 bit5");
+        assert!(!decode_pin_caps(1 << 6).eapd_capable, "bit6 是 balanced I/O");
+    }
+
+    #[test]
+    fn pin_all_fields_decode_from_one_combined_value() {
+        // 组合置位，确认各字段互不干扰。
+        let resp = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 12);
+        let c = decode_pin_caps(resp);
+        assert!(c.impedance_sense && c.headphone && c.presence_detect);
+        assert!(c.out_capable && c.in_capable && c.eapd_capable);
+        assert!(c.balanced_io && c.hdmi && c.vref_control);
+    }
+
+    // ================= AC_PAR_AMP_OUT_CAP 解码 =================
+
+    #[test]
+    fn amp_out_caps_decode_each_field() {
+        // offset(bit0) + step(bit1..2) + num_steps(bit3..6) + mute(bit7)
+        let resp = 1u32 | (1 << 1) | (3 << 3) | (1 << 7);
+        let c = decode_amp_out_caps(resp);
+        assert!(c.has_offset);
+        assert_eq!(c.step_code, 1);
+        assert_eq!(c.num_steps, 3);
+        assert!(c.mute_capable);
+    }
+
+    #[test]
+    fn amp_out_caps_step_field_does_not_bleed_into_num_steps() {
+        // S19 边界：step_code 是 bit1..2，num_steps 是 bit3..6。
+        // step_code=3（保留值）时不得让 num_steps 变成 4。
+        let c = decode_amp_out_caps(3 << 1);
+        assert_eq!(c.step_code, 3);
+        assert_eq!(c.num_steps, 0, "step 位不得渗入 num_steps");
+    }
+
+    #[test]
+    fn amp_undeclared_is_detected_from_zero_response() {
+        // S16 核心判据：QEMU 非 mixer 版返回 QEMU_HDA_AMP_NONE（全零）。
+        // 驱动必须据此**跳过** AMP 配置，而不是对未声明的能力下命令。
+        assert!(amp_caps_undeclared(&decode_amp_out_caps(0)), "全零 = 能力未声明");
+        // 只要声明了任何一项能力，就不再是"未声明"。
+        assert!(!amp_caps_undeclared(&decode_amp_out_caps(1)), "声明了 offset 即非未声明");
+        assert!(!amp_caps_undeclared(&decode_amp_out_caps(3 << 3)), "声明了步数即非未声明");
+        assert!(!amp_caps_undeclared(&decode_amp_out_caps(1 << 7)), "声明了静音即非未声明");
+    }
+
+    #[test]
+    fn amp_step_to_db_refuses_reserved_code() {
+        assert_eq!(amp_step_to_db(0), Some(1));
+        assert_eq!(amp_step_to_db(1), Some(2));
+        assert_eq!(amp_step_to_db(2), Some(4));
+        assert_eq!(amp_step_to_db(3), None, "编码 3 是保留值，不得猜测步长");
+    }
+    // ================= AC_FMT 格式字 =================
+
+    #[test]
+    fn fmt_word_matches_the_historically_hardcoded_value() {
+        // 这是本次改造的**等价性证明**：旧代码硬编码 `0x11`（2ch/16bit/48k）。
+        // 新代码由命名字段算出。必须逐位相等，否则改造引入了行为变化。
+        let derived = make_format_word(2, FMT_BITS_CODE_16, FMT_RATE_CODE_48K, FMT_MULT_X1);
+        assert_eq!(derived, 0x11, "命名化改造不得改变字的实际值");
+    }
+
+    #[test]
+    fn fmt_word_fields_land_on_the_specified_bits() {
+        // 逐字段验证位位置：把单个字段设为非零，确认它落在规范位区间。
+        assert_eq!(make_format_word(2, 0, 0, 0), 0x0001, "通道数-1 @ bit0..3");
+        assert_eq!(make_format_word(3, 0, 0, 0), 0x0002, "3 声道 -> 编码 2");
+        assert_eq!(make_format_word(1, 1, 0, 0), 0x0010, "位宽编码 @ bit4..6");
+        assert_eq!(make_format_word(1, 0, 1, 0), 0x0100, "采样率编码 @ bit8..10");
+        assert_eq!(make_format_word(1, 0, 0, 1), 0x0800, "倍频编码 @ bit11..13");
+    }
+
+    #[test]
+    fn fmt_word_reserved_bits_are_always_zero() {
+        // bit7/bit14 保留、bit15=0 表示 PCM。用最大字段值构造，确认保留位不被污染。
+        let w = make_format_word(8, 7, 7, 3);
+        assert_eq!(w & (1 << 7), 0, "bit7 是保留位，必须为 0");
+        assert_eq!(w & (1 << 14), 0, "bit14 是保留位，必须为 0");
+        assert_eq!(w & (1 << 15), 0, "bit15=0 表示 PCM 流类型");
+    }
+
+    #[test]
+    fn fmt_word_round_trips_through_parse() {
+        // 打包/解包必须互逆：这是回读校验（读设备返回的格式字）的正确性基础。
+        for ch in 1..=8u32 {
+            for bits in 0..=4u32 {
+                for rate in 0..=6u32 {
+                    for mult in 0..=2u32 {
+                        let w = make_format_word(ch, bits, rate, mult);
+                        assert_eq!(
+                            parse_format_word(w),
+                            (ch, bits, rate, mult),
+                            "ch={ch} bits={bits} rate={rate} mult={mult} 往返不一致"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fmt_word_channel_overflow_does_not_corrupt_bits_field() {
+        // S19 边界：通道数编码只有 4 位，超范围时只允许**截断**，
+        // 绝不允许溢出污染相邻的位宽字段。
+        let w = make_format_word(20, FMT_BITS_CODE_16, 0, 0);
+        assert_eq!((w >> 4) & 0x7, FMT_BITS_CODE_16, "通道溢出不得污染位宽编码");
+        assert_eq!((w >> 8) & 0x7, 0, "通道溢出不得污染采样率编码");
+    }
+    // ================= widget 能力解码 =================
+
+    #[test]
+    fn widget_type_is_bits_20_to_23() {
+        assert_eq!(decode_widget_caps(WIDGET_AUDIO_OUTPUT << 20).widget_type, WIDGET_AUDIO_OUTPUT);
+        assert_eq!(decode_widget_caps(WIDGET_AUDIO_INPUT << 20).widget_type, WIDGET_AUDIO_INPUT);
+        assert_eq!(decode_widget_caps(WIDGET_AUDIO_MIXER << 20).widget_type, WIDGET_AUDIO_MIXER);
+        assert_eq!(decode_widget_caps(WIDGET_AUDIO_SELECTOR << 20).widget_type, WIDGET_AUDIO_SELECTOR);
+        assert_eq!(decode_widget_caps(WIDGET_PIN_COMPLEX << 20).widget_type, WIDGET_PIN_COMPLEX);
+    }
+
+    #[test]
+    fn widget_type_does_not_leak_from_low_bits() {
+        // 低 20 位全置 1 时，widget_type 必须仍为 0（不得渗入）。
+        let c = decode_widget_caps(0x000f_ffff);
+        assert_eq!(c.widget_type, 0, "低 20 位不得渗入 widget_type");
+    }
+
+    #[test]
+    fn widget_stereo_is_bit0_and_connlist_is_bit8() {
+        assert!(decode_widget_caps(1).stereo, "stereo 是 bit0");
+        assert!(!decode_widget_caps(1).has_connlist, "bit0 不是 connlist");
+        assert!(decode_widget_caps(1 << 8).has_connlist, "connlist 是 bit8");
+        assert!(!decode_widget_caps(1 << 8).stereo, "bit8 不是 stereo");
+    }
+
+    #[test]
+    fn widget_amp_bits_are_distinct() {
+        assert!(decode_widget_caps(1 << 9).in_amp, "in_amp 是 bit9");
+        assert!(decode_widget_caps(1 << 10).out_amp, "out_amp 是 bit10");
+        let c = decode_widget_caps(1 << 9);
+        assert!(c.in_amp && !c.out_amp, "输入放大器位不得被判为输出放大器");
+    }
+
+    #[test]
+    fn widget_type_name_reports_unknown_honestly() {
+        assert_eq!(widget_type_name(WIDGET_AUDIO_OUTPUT), "Audio Output");
+        assert_eq!(widget_type_name(WIDGET_PIN_COMPLEX), "Pin Complex");
+        // 未知类型如实回报 UNKNOWN，不猜一个看起来合理的名字。
+        assert_eq!(widget_type_name(0xf), "UNKNOWN", "未知类型必须如实回报 UNKNOWN");
+        assert_eq!(widget_type_name(0xe), "UNKNOWN");
+    }
+
+    #[test]
+    fn qemu_realistic_output_dac_cap_decodes_to_dac() {
+        // QEMU hda-codec-common.h 的 DAC widget cap：
+        //   AC_WID_AUD_OUT(0) | FORMAT_OVRD(bit1) | AMP_OVRD(bit2)
+        //   | OUT_AMP(bit10) | STEREO(bit0)
+        // 求和：1 + 2 + 4 + 0x400 = 0x407。这是驱动在现场真正会遇到的值。
+        // 初版误写成 0x406（漏了 STEREO 的 bit0），断言 stereo 因而是**错的**，
+        // 解码器本身正确。留注记。
+        let resp = 0x0000_0407u32;
+        let c = decode_widget_caps(resp);
+        assert_eq!(c.widget_type, WIDGET_AUDIO_OUTPUT, "QEMU DAC 必须判为音频输出");
+        assert!(c.stereo);
+        assert!(c.out_amp);
+        assert!(c.format_override);
+        assert!(c.amp_param_override);
+        assert!(!c.has_connlist, "QEMU 的 DAC 无连接列表");
+    }
+
+    #[test]
+    fn qemu_realistic_pin_complex_decodes_to_pin() {
+        // Pin Complex：type=0x4 -> bit20..23 = 4。
+        let resp = (WIDGET_PIN_COMPLEX << 20) | 0x0000_0009;
+        let c = decode_widget_caps(resp);
+        assert_eq!(c.widget_type, WIDGET_PIN_COMPLEX);
+    }
+
+    // ================= 跨字段回归：真实 QEMU 值端到端解码 =================
+
+    #[test]
+    fn qemu_duplex_full_capability_set_decodes_consistently() {
+        // 把 QEMU hda-duplex 的一组典型响应放在一起解码，
+        // 确认各解码器在面对真实值时给出一致的、可解释的结果。
+        //
+        // AC_PAR_PCM：44.1k(bit5) + 48k(bit6)，16 位(code 1)，2 声道(1)
+        // 位宽用**位图**：16 位 = bit1 -> (1<<17) 即 (1<<(16+1))。
+        let pcm = decode_pcm_caps((1 << 5) | (1 << 6) | (1 << 17));
+        assert!(pcm_supports_rate(&pcm, 48000));
+        assert!(pcm_supports_depth(&pcm, 16), "必须解出 16 位支持");
+        assert!(!pcm_supports_depth(&pcm, 8), "未声明的位宽不得判为支持");
+        //
+        // AC_PAR_STREAM：PCM(bit0)，最小 6*8k=48k，最大 12*8k=96k
+        let stream = decode_stream_caps(1 | (6 << 8) | (12 << 16));
+        assert!(stream.pcm, "必须声明支持 PCM 才可起 PCM 流");
+        assert_eq!(stream.rate_min_mult * 8000, 48000);
+        assert_eq!(stream.rate_max_mult * 8000, 96000);
+        //
+        // AC_PAR_CONNLIST_LEN：DAC 无连接列表
+        assert_eq!(decode_connlist_len(0), (0, false));
+    }
+
+    #[test]
+    fn capability_gate_rejects_unsupported_format() {
+        // S16 核心用途：**用能力裁决格式，而非硬编码 STREAM_FMT=0x11**。
+        // 若设备只支持 8kHz，而驱动硬编码 48kHz，此处必须判为不支持。
+        let only_8k = decode_pcm_caps(1); // bit0 = 8kHz
+        assert!(!pcm_supports_rate(&only_8k, 48000), "设备未声明 48k 时必须拒绝 48k");
+        assert!(pcm_supports_rate(&only_8k, 8000));
+        //
+        let no_pcm = decode_stream_caps(2); // 只有 AC3，无 PCM
+        assert!(!no_pcm.pcm, "设备未声明 PCM 时不得起 PCM 流");
+    }
+}
