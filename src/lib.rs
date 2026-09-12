@@ -773,6 +773,170 @@ fn route_backtrack(
     }
 }
 
+
+// ---------- 批次六 R2/R3：动词编码 ----------
+//
+// **为何编码要放库里**：这些是**位打包**，错一位就是往错误 widget 下命令
+// 或把增益写到错误的声道 —— 设备不会报错，只会静默错下去。
+// 放在库里就能穷举验证位域，而不是「在 QEMU 上跑一遍看打印对不对」。
+
+// —— verb 码（规范 §7.3.3）——
+
+/// 设置连接选择（`AC_VERB_SET_CONNECT_SEL`）。
+pub const AC_VERB_SET_CONNECT_SEL: u32 = 0x0701;
+/// 读回连接选择（`AC_VERB_GET_CONNECT_SEL`）。
+pub const AC_VERB_GET_CONNECT_SEL: u32 = 0x0f01;
+/// 设置电源状态（`AC_VERB_SET_POWER_STATE`）。
+pub const AC_VERB_SET_POWER_STATE: u32 = 0x0705;
+/// 读回电源状态（`AC_VERB_GET_POWER_STATE`）。
+pub const AC_VERB_GET_POWER_STATE: u32 = 0x0f05;
+/// 设置放大器增益与静音（`AC_VERB_SET_AMP_GAIN_MUTE`）。
+pub const AC_VERB_SET_AMP_GAIN_MUTE: u32 = 0x0300;
+/// 读回放大器增益与静音（`AC_VERB_GET_AMP_GAIN_MUTE`）。
+pub const AC_VERB_GET_AMP_GAIN_MUTE: u32 = 0x0b00;
+/// 设置引脚控制（`AC_VERB_SET_PIN_WIDGET_CONTROL`）。
+pub const AC_VERB_SET_PIN_WIDGET_CONTROL: u32 = 0x0707;
+/// 设置 EAPD 与平衡使能（`AC_VERB_SET_EAPD_BTLENABLE`）。
+pub const AC_VERB_SET_EAPD_BTLENABLE: u32 = 0x070c;
+
+// —— 电源状态（规范 §7.3.3.10）——
+
+/// D0：完全上电。
+pub const POWER_STATE_D0: u32 = 0x00;
+/// D1：部分省电。
+pub const POWER_STATE_D1: u32 = 0x01;
+/// D2：更深省电。
+pub const POWER_STATE_D2: u32 = 0x02;
+/// D3：最高省电（热态）。
+pub const POWER_STATE_D3: u32 = 0x03;
+
+/// 从 `GET_POWER_STATE` 响应取出实际电源状态。
+///
+/// **位域陷阱**：响应 bit0..1 是**实际状态**，bit2..3 是**设定状态**。
+/// 规范的 `SET_POWER_STATE` 允许设备**延迟**生效：下命令后立刻读回，
+/// bit0..1 可能仍是旧值，而 bit2..3 已经是新值。故必须读 **bit0..1**
+/// 来确认真的到了 D0，读 bit2..3 只会看到自己刚写下去的东西。
+pub fn power_state_actual(resp: u32) -> u32 {
+    resp & 0x3
+}
+
+/// 从 `GET_POWER_STATE` 响应取出设定状态（bit2..3）。
+pub fn power_state_set(resp: u32) -> u32 {
+    (resp >> 2) & 0x3
+}
+
+// —— 连接选择（规范 §7.3.3.3）——
+
+/// `SET_CONNECT_SEL` 的 payload 就是连接项**下标**（不是 NID）。
+///
+/// **这是极易混淆的一点**：连接列表里存的是 NID，而下命令时给的是该 NID
+/// 在列表中的**位置**。把 NID 当 payload 发出去，会选中一个完全无关的连接
+/// （甚至越界，行为未定义）。故此函数刻意只接受下标。
+pub fn connect_sel_payload(index: usize) -> u32 {
+    index as u32
+}
+
+/// 在连接列表中查 `nid` 的下标（`SET_CONNECT_SEL` 需要的正是下标）。
+///
+/// 找不到返回 `None` —— **不得**退化返回 0：0 是一个合法的下标，
+/// 静默选中第 0 项会让音频走到错误的下游而没有任何错误迹象。
+pub fn connect_sel_index_for(conns: &[u8], nid: u8) -> Option<usize> {
+    conns.iter().position(|c| *c == nid)
+}
+
+// —— 放大器增益（规范 §7.3.3.7 / §7.3.4.14）——
+
+/// `SET_AMP_GAIN_MUTE` payload 的位域构造。
+///
+/// 位域（规范 §7.3.3.7）：
+///
+/// | 位 | 含义 |
+/// |---|---|
+/// | 15 | 0 = 输出放大器，1 = 输入放大器 |
+/// | 14 | 0 = 左声道，1 = 右声道 |
+/// | 13 | **保留，必须为 0** |
+/// | 12:8 | 连接项下标（`index`） |
+/// | 7 | **静音**：0 = 不静音，1 = 静音 |
+/// | 6:0 | 增益值（7 位，有符号语义，见 `amp_gain_field`） |
+///
+/// **静音位必须显式清 0 才叫「解除静音」**。默认写 0 若把 bit7 留在 1，
+/// 结果就是「设了增益但仍然静音」—— 回读增益看起来完全正确，
+/// 却没有声音。这是本批次最隐蔽的失败模式之一。
+pub fn amp_payload(input_amp: bool, right_channel: bool, index: u32, mute: bool, gain: u32) -> u32 {
+    ((input_amp as u32) << 15)
+        | ((right_channel as u32) << 14)
+        | ((index & 0x1f) << 8)
+        | ((mute as u32) << 7)
+        | (gain & 0x7f)
+}
+
+/// 增益字段的**有效范围与零值**（由 `AC_PAR_AMP_OUT_CAP` 反推）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmpGainRange {
+    /// 规范中的 OFFSET：增益字段 0 对应的实际 dB 值（负值表示衰减）。
+    pub offset: i32,
+    /// 可调步数。
+    pub num_steps: u32,
+}
+
+/// 由能力位图推导增益范围。
+///
+/// 规范 §7.3.4.14：若 `OFFSET` 存在，可用范围是 `-OFFSET .. (NUM_STEPS - OFFSET)`；
+/// 若不存在（除数为 1 的情形），范围是 `0 .. NUM_STEPS`。
+///
+/// **为何必须反推而不是直接写 0**：`OFFSET != 0` 时，增益字段 0 表示
+/// **最大衰减**，写 0 等于把音量关到最小 —— 而回读会显示「增益已设置」，
+/// 完全没有错误迹象。计划对此有明确警告。
+pub fn amp_gain_range(caps: &AmpOutCaps) -> AmpGainRange {
+    let offset = if caps.has_offset { caps.num_steps as i32 } else { 0 };
+    AmpGainRange { offset, num_steps: caps.num_steps }
+}
+
+/// 把「最大增益」编成增益字段值。
+///
+/// 最大增益对应的字段值就是 `NUM_STEPS`（OFFSET 存在时即 `NUM_STEPS - 0`，
+/// 不存在时即范围上界）。返回 `None` 表示能力未声明（`NUM_STEPS == 0`）——
+/// 此时**不下命令**，如实报告「该 widget 无输出放大器能力」。
+pub fn amp_max_gain_field(caps: &AmpOutCaps) -> Option<u32> {
+    if amp_caps_undeclared(caps) || caps.num_steps == 0 {
+        return None;
+    }
+    Some(caps.num_steps)
+}
+
+/// 从 `GET_AMP_GAIN_MUTE` 响应取出增益字段（bit0..6）。
+pub fn amp_get_gain_field(resp: u32) -> u32 {
+    resp & 0x7f
+}
+
+/// 从 `GET_AMP_GAIN_MUTE` 响应取出静音位（bit7）。
+pub fn amp_get_mute(resp: u32) -> bool {
+    resp & (1 << 7) != 0
+}
+
+// —— 引脚控制与 EAPD（规范 §7.3.3.12 / §7.3.3.15）——
+
+/// `SET_PIN_WIDGET_CONTROL` 的 OUT_ENABLE 位（bit6）。
+pub const PIN_CTL_OUT_ENABLE: u32 = 1 << 6;
+/// `SET_PIN_WIDGET_CONTROL` 的 IN_ENABLE 位（bit5）。
+pub const PIN_CTL_IN_ENABLE: u32 = 1 << 5;
+/// `SET_PIN_WIDGET_CONTROL` 的 HP_ENABLE 位（bit7）。
+pub const PIN_CTL_HP_ENABLE: u32 = 1 << 7;
+
+/// 输出引脚上电所需的控制字：OUT_ENABLE。
+///
+/// 计划指定 payload = 0x40，即 `PIN_CTL_OUT_ENABLE`。
+/// 用常量而非字面量 0x40，是为了让它与位定义单点对应（S13/S15）。
+pub const PIN_CTL_OUTPUT_ON: u32 = PIN_CTL_OUT_ENABLE;
+
+/// `SET_EAPD_BTLENABLE` 的 EAPD 使能位（bit1）。
+pub const EAPD_ENABLE: u32 = 1 << 1;
+
+/// 从 `GET_EAPD_BTLENABLE` 响应取出 EAPD 位。
+pub fn eapd_enabled(resp: u32) -> bool {
+    resp & EAPD_ENABLE != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,6 +1860,225 @@ mod tests {
         // 4 是路径上的**真实**中间节点（音频确实经 Mixer(4) 到 Pin(5)），
         // 这里要断言的是「自环没有被走下去」，而不是「4 不在链上」。
         assert_eq!(r.nodes(), &[2, 4, 5], "the self-loop must be skipped, not descended into");
+    }
+
+
+    // ---------- 批次六 R2-c / R3：动词编码与读回解码 ----------
+
+    /// R2: SET_CONNECT_SEL 的 payload 是连接项**下标**，不是 NID。
+    ///
+    /// 这是极易混淆的一点。连接列表存的是 NID，下命令给的是位置。
+    /// 把 NID 当 payload 会选中无关连接，且设备不会报错。
+    #[test]
+    fn test_r2_connect_sel_payload_is_index_not_nid() {
+        let conns = [30u8, 31u8, 2u8];
+        // NID 2 在列表中的下标是 2。
+        assert_eq!(connect_sel_index_for(&conns, 2), Some(2));
+        assert_eq!(connect_sel_payload(2), 2);
+        // 传 NID(30) 会得到下标 0，两者必须能区分开。
+        assert_eq!(connect_sel_index_for(&conns, 30), Some(0));
+    }
+
+    /// R2: 连接项不在列表里时返回 None，**不得**退化成 Some(0)。
+    ///
+    /// 0 是合法下标，静默选中第 0 项会让音频走到错误的下游而没有错误迹象。
+    #[test]
+    fn test_r2_missing_connection_does_not_default_to_index_zero() {
+        let conns = [30u8, 31u8];
+        assert_eq!(
+            connect_sel_index_for(&conns, 2),
+            None,
+            "an absent connection must not silently become index 0"
+        );
+    }
+
+    /// R2: 连接项下标越界时不得发包（下标必须落在列表内）。
+    #[test]
+    fn test_r2_connect_sel_index_is_bounded_by_list_length() {
+        let conns = [30u8, 31u8];
+        // 存在的项，其下标必然 < len。
+        for (i, c) in conns.iter().enumerate() {
+            assert_eq!(connect_sel_index_for(&conns, *c), Some(i));
+            assert!(i < conns.len());
+        }
+    }
+
+    /// R3: SET_POWER_STATE payload 就是状态码本身。
+    #[test]
+    fn test_r3_power_state_d0_is_zero() {
+        assert_eq!(POWER_STATE_D0, 0);
+        assert_eq!(POWER_STATE_D3, 3);
+    }
+
+    /// R3: **读回电源状态必须读实际位（bit0..1），不是设定位（bit2..3）**。
+    ///
+    /// 规范允许设备延迟上电：刚下完 SET_POWER_STATE(D0)，
+    /// 实际位可能仍是 D3，而设定位已经是 D0。若读设定位，
+    /// 就会在设备还没真正上电时报「已到 D0」—— 正是计划点名要避免的假设。
+    #[test]
+    fn test_r3_power_readback_uses_actual_bits_not_set_bits() {
+        // 设定为 D0（bit2..3 = 0），但实际仍是 D3（bit0..1 = 3）。
+        let resp = 0b0000_0011u32;
+        assert_eq!(power_state_actual(resp), POWER_STATE_D3, "actual state is still D3");
+        assert_eq!(power_state_set(resp), POWER_STATE_D0, "the set field already says D0");
+        assert_ne!(
+            power_state_actual(resp),
+            POWER_STATE_D0,
+            "a delayed power-up must not be reported as D0"
+        );
+        // 真正上电后：实际与设定都是 D0。
+        let done = 0b0000_0000u32;
+        assert_eq!(power_state_actual(done), POWER_STATE_D0);
+    }
+
+    /// R3: AMP payload 位域逐位验证。
+    ///
+    /// 错一位就是往错误声道写、或写到错误下标、或忘记解静音。
+    #[test]
+    fn test_r3_amp_payload_bitfields_are_exact() {
+        // 输出放大器、左声道、下标 0、不静音、增益 0x7f。
+        let p = amp_payload(false, false, 0, false, 0x7f);
+        assert_eq!(p & (1 << 15), 0, "bit15=0 means output amplifier");
+        assert_eq!(p & (1 << 14), 0, "bit14=0 means left channel");
+        assert_eq!(p & (1 << 13), 0, "bit13 is reserved and must stay 0");
+        assert_eq!((p >> 8) & 0x1f, 0, "index occupies bit12..8");
+        assert_eq!(p & (1 << 7), 0, "bit7=0 means UNMUTED");
+        assert_eq!(p & 0x7f, 0x7f, "gain occupies bit6..0");
+    }
+
+    /// R3: **静音位必须能显式清零** —— 这是最隐蔽的失败模式。
+    ///
+    /// 若把 bit7 留在 1，结果是「设了增益但仍然静音」：回读增益完全正确，
+    /// 却没有声音。故解静音时必须显式传 mute=false 并验证 bit7 为 0。
+    #[test]
+    fn test_r3_unmute_clears_bit7_explicitly() {
+        let muted = amp_payload(false, false, 0, true, 0x20);
+        let unmuted = amp_payload(false, false, 0, false, 0x20);
+        assert_ne!(muted & (1 << 7), 0, "mute=true must set bit7");
+        assert_eq!(unmuted & (1 << 7), 0, "mute=false must CLEAR bit7");
+        // 两者只在 bit7 上不同。
+        assert_eq!(muted ^ unmuted, 1 << 7);
+    }
+
+    /// R3: 输入/输出放大器与左右声道由 bit15/bit14 区分。
+    #[test]
+    fn test_r3_amp_payload_distinguishes_input_output_and_channels() {
+        let out_l = amp_payload(false, false, 0, false, 0);
+        let out_r = amp_payload(false, true, 0, false, 0);
+        let in_l = amp_payload(true, false, 0, false, 0);
+        assert_eq!(out_r ^ out_l, 1 << 14);
+        assert_eq!(in_l ^ out_l, 1 << 15);
+    }
+
+    /// R3: 增益字段只占 7 位，超出的高位不得溢出到 index 字段。
+    ///
+    /// **S19 边界**：调用方传入 >0x7f 时若不掩码，会污染 bit12..8（index），
+    /// 于是「调音量」变成「切换连接」—— 后果完全不可预期。
+    #[test]
+    fn test_r3_gain_field_masks_to_seven_bits() {
+        let p = amp_payload(false, false, 0x1f, false, 0xff);
+        assert_eq!(p & 0x7f, 0x7f, "gain must be masked into bit6..0");
+        assert_eq!((p >> 8) & 0x1f, 0x1f, "index must be unaffected by the gain");
+        // **关键**：gain=0xff 时若不做掩码，bit7（静音位）会被置 1，
+        // 结果是「调音量顺手把声音静掉了」，而增益回读看起来完全正常。
+        assert_eq!(p & (1 << 7), 0, "an oversized gain must not leak into the MUTE bit");
+    }
+
+    /// R3: 下标字段只占 5 位，超出不得溢出到声道/静音位。
+    #[test]
+    fn test_r3_index_field_masks_to_five_bits() {
+        let p = amp_payload(false, false, 0xff, false, 0);
+        assert_eq!((p >> 8) & 0x1f, 0x1f, "index must be masked into bit12..8");
+        assert_eq!(p & 0x7f, 0, "gain must stay 0");
+        assert_eq!(p & (1 << 13), 0, "bit13 must stay clear");
+    }
+
+    /// R3: **最大增益从能力反推，绝不直接写 0**。
+    ///
+    /// OFFSET != 0 时增益字段 0 表示最大衰减 —— 写 0 等于把音量关到最小，
+    /// 而回读会显示「增益已设置」，毫无错误迹象。
+    #[test]
+    fn test_r3_max_gain_derives_from_capability_not_zero() {
+        let caps = AmpOutCaps {
+            has_offset: true,
+            step_code: 0,
+            num_steps: 0x20,
+            mute_capable: true,
+            input_amp_raw: 0,
+        };
+        let r = amp_gain_range(&caps);
+        assert_eq!(r.offset, 0x20, "offset equals num_steps when OFFSET is present");
+        assert_eq!(r.num_steps, 0x20);
+        let g = amp_max_gain_field(&caps).expect("max gain must be derivable");
+        assert_eq!(g, 0x20, "max gain field is NUM_STEPS");
+        assert_ne!(g, 0, "writing 0 would be maximum attenuation, not maximum gain");
+    }
+
+    /// R3: 无 OFFEN 时 OFFEN = 0，范围从 0 起算。
+    #[test]
+    fn test_r3_amp_offset_zero_when_offen_absent() {
+        let caps = AmpOutCaps {
+            has_offset: false,
+            step_code: 1,
+            num_steps: 0x10,
+            mute_capable: true,
+            input_amp_raw: 0,
+        };
+        assert_eq!(amp_gain_range(&caps).offset, 0);
+        assert_eq!(amp_max_gain_field(&caps), Some(0x10));
+    }
+
+    /// R3: **能力未声明时不得下 AMP 命令**，如实返回 None（S16/S07）。
+    ///
+    /// QEMU 非 mixer 版即 AMP_OUT_CAP 全零。此时对未声明的能力下命令
+    /// 是无意义且可能有害的。
+    #[test]
+    fn test_r3_undeclared_amp_capability_yields_no_command() {
+        let caps = AmpOutCaps {
+            has_offset: false,
+            step_code: 0,
+            num_steps: 0,
+            mute_capable: false,
+            input_amp_raw: 0,
+        };
+        assert!(amp_caps_undeclared(&caps));
+        assert_eq!(
+            amp_max_gain_field(&caps),
+            None,
+            "no AMP command may be issued for an undeclared capability"
+        );
+    }
+
+    /// R3: AMP 读回解码取增益 bit6..0 与静音 bit7。
+    #[test]
+    fn test_r3_amp_readback_decodes_gain_and_mute() {
+        let ok = 0x0000_0020u32;
+        assert_eq!(amp_get_gain_field(ok), 0x20);
+        assert!(!amp_get_mute(ok), "bit7 clear means unmuted");
+        let muted = 0x0000_00a0u32;
+        assert_eq!(amp_get_gain_field(muted), 0x20, "mute must not corrupt the gain field");
+        assert!(amp_get_mute(muted));
+    }
+
+    /// R3: 引脚控制字 = OUT_ENABLE（计划指定的 0x40）。
+    #[test]
+    fn test_r3_pin_output_enable_value() {
+        assert_eq!(PIN_CTL_OUTPUT_ON, 0x40);
+        assert_eq!(PIN_CTL_OUTPUT_ON, PIN_CTL_OUT_ENABLE);
+        assert_eq!(PIN_CTL_OUTPUT_ON & PIN_CTL_IN_ENABLE, 0, "output must not enable input");
+    }
+
+    /// R3: EAPD payload = 0x02，且读回解码一致。
+    ///
+    /// 计划特别警告 EAPD 最易被低估：不置位即**彻底静音**，
+    /// 而所有寄存器回读都「看起来正确」。故读回校验必不可少。
+    #[test]
+    fn test_r3_eapd_value_and_readback() {
+        assert_eq!(EAPD_ENABLE, 0x02);
+        assert!(eapd_enabled(0x0000_0002));
+        assert!(!eapd_enabled(0x0000_0000), "EAPD not set would silence the amplifier");
+        // bit0 是 BTL 使能，不等于 EAPD 使能。
+        assert!(!eapd_enabled(0x0000_0001));
     }
 
 }
