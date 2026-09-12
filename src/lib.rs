@@ -937,6 +937,84 @@ pub fn eapd_enabled(resp: u32) -> bool {
     resp & EAPD_ENABLE != 0
 }
 
+
+// ---------- 批次六 R2：路由下发的**协议逻辑**（与 I/O 解耦） ----------
+//
+// `apply_route` 直接调用 `codec_verb_ic`，无法在宿主上测试。
+// 这里把其中**纯粹的决策部分**抽出来：给定路径与拓扑，算出「要对哪个 nid
+// 写哪个下标，期望读回什么」。I/O 留在设备侧。
+//
+// **为何这样拆不是「为测试而测试」**：真正容易错的是**下标推导**
+// （连接项下标 vs NID 的混淆），而它恰恰是纯逻辑。把它抽出来就能穷举，
+// 而 QEMU 上根本没有路由可供端到端验证（见 unittodo9 批次六实测记录）。
+
+/// 一条待下发的连接选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectSelection {
+    /// 要对哪个 widget 下发（它有连接列表，需要选输入）。
+    pub target_nid: u8,
+    /// 选中的连接项**下标**（不是 NID）。
+    pub index: usize,
+    /// 该下标对应的 NID，仅供日志与读回核对。
+    pub upstream_nid: u8,
+}
+
+/// 路径上需要施加的连接选择序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePlan {
+    pub selections: [Option<ConnectSelection>; ROUTE_MAX_HOPS],
+    pub len: usize,
+}
+
+impl RoutePlan {
+    /// 有效的选择序列切片。
+    pub fn items(&self) -> &[Option<ConnectSelection>] {
+        &self.selections[..self.len]
+    }
+}
+
+/// 由路径与拓扑推导需要下发的连接选择序列。
+///
+/// 对路径上每一对相邻节点 `(下游, 上游)`：下游若有连接列表，
+/// 就在其中找到上游的**下标**并下发。没有连接列表的节点跳过（无输入可选，
+/// 不是错误 —— 例如 DAC 就没有连接列表）。
+///
+/// **找不到下标必须先失败**：继续下发会让下游选中一个**合法但错误**的输入，
+/// 设备不会报错，回读也会显示「已设置」，而音频走错了路。
+pub fn plan_route(route: &Route, nodes: &[RouteNode], conns: &[u8]) -> Result<RoutePlan, RouteError> {
+    let path = route.nodes();
+    let mut plan = RoutePlan { selections: [None; ROUTE_MAX_HOPS], len: 0 };
+    let mut i = 0usize;
+    while i + 1 < path.len() {
+        // **方向**：`path` 是 DAC 到 Pin 的正向链，故 `path[i]` 是**上游**（供方）、
+        // `path[i+1]` 是**下游**（收方）。要选输入的是下游，它选的是上游。
+        // 初版把这两个写反了，症状是「所有节点都被当成 DAC 跳过」-> 计划为空。
+        let upstream = path[i];
+        let downstream = path[i + 1];
+        let node = match nodes.iter().find(|n| n.nid == downstream) {
+            Some(n) => *n,
+            None => return Err(RouteError::MalformedTopology),
+        };
+        if node.conn_count > 0 {
+            let s = node.conn_start;
+            let e = s + node.conn_count as usize;
+            if e > conns.len() {
+                return Err(RouteError::MalformedTopology);
+            }
+            let list = &conns[s..e];
+            let index = match connect_sel_index_for(list, upstream) {
+                Some(x) => x,
+                None => return Err(RouteError::MalformedTopology),
+            };
+            plan.selections[plan.len] =
+                Some(ConnectSelection { target_nid: downstream, index, upstream_nid: upstream });
+            plan.len += 1;
+        }
+        i += 1;
+    }
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2079,6 +2157,103 @@ mod tests {
         assert!(!eapd_enabled(0x0000_0000), "EAPD not set would silence the amplifier");
         // bit0 是 BTL 使能，不等于 EAPD 使能。
         assert!(!eapd_enabled(0x0000_0001));
+    }
+
+
+    // ---------- 批次六 R2：路由下发计划（纯逻辑） ----------
+
+    /// R2: 三段路径产生两条连接选择（Pin 与 Mixer 各一条；DAC 无连接列表）。
+    #[test]
+    fn test_r2_plan_emits_one_selection_per_node_with_connlist() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(4, super::WIDGET_AUDIO_MIXER, false, 0, 1),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 1, 1),
+        ];
+        let conns = [2u8, 4u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        let p = plan_route(&r, &nodes, &conns).unwrap();
+        assert_eq!(p.len, 2, "DAC has no connlist, so two nodes need a selection");
+        // 计划按**链首到链尾**的顺序产出：先给 Mixer(4) 选输入 DAC(2)，
+        // 再给 Pin(5) 选输入 Mixer(4)。
+        let a = p.items()[0].unwrap();
+        assert_eq!(a.target_nid, 4, "the mixer comes first in the forward chain");
+        assert_eq!(a.index, 0, "Mixer(4)'s list is [2], so DAC(2) sits at index 0");
+        assert_eq!(a.upstream_nid, 2);
+        let b = p.items()[1].unwrap();
+        assert_eq!(b.target_nid, 5, "the pin is downstream of the mixer");
+        assert_eq!(b.index, 0, "Pin(5)'s list is [4], so Mixer(4) sits at index 0");
+        assert_eq!(b.upstream_nid, 4);
+    }
+
+    /// R2: 下发的下标必须是**该节点连接列表内**的位置（而非 NID）。
+    ///
+    /// 用一条上游 NID 恰好等于「下标 0 之外的数」的列表来区分二者：
+    /// 若把 NID 当 payload，就会下发 31 而不是 2。
+    #[test]
+    fn test_r2_plan_sends_index_not_nid() {
+        // 连接项必须都指向**存在**的 NID：solve_route 会校验这一点，
+        // 悬空连接项会被判为 MalformedTopology（这是正确行为，已在别处测试）。
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(30, super::WIDGET_AUDIO_MIXER, false, 0, 0),
+            node(31, super::WIDGET_AUDIO_MIXER, false, 0, 0),
+            // Pin(5) 的连接列表是 [30, 31, 2]，上游 NID=2 位于**下标 2**。
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 3),
+        ];
+        let conns = [30u8, 31u8, 2u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        assert_eq!(r.nodes(), &[2, 5]);
+        let p = plan_route(&r, &nodes, &conns).unwrap();
+        let s = p.items()[0].unwrap();
+        assert_eq!(s.index, 2, "payload must be the list position, not the NID");
+        assert_eq!(s.upstream_nid, 2, "the upstream NID is 2, which is NOT the payload");
+    }
+
+    /// R2: 跳过多连接列表的节点，不产生多余下发。
+    #[test]
+    fn test_r2_plan_skips_nodes_without_connlist() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        let conns = [2u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        let p = plan_route(&r, &nodes, &conns).unwrap();
+        assert_eq!(p.len, 1);
+    }
+
+    /// R2: 上游不在下游连接列表里时**必须失败**，不得继续下发。
+    ///
+    /// 继续下发会让设备选中一个「合法但错误」的输入：不报错、回读正常，
+    /// 但音频走了错路。这是最需要避免的静默失败。
+    #[test]
+    fn test_r2_plan_fails_when_upstream_missing_from_connlist() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        // 连接列表里只有 3，没有 2。
+        let conns = [3u8];
+        let route = Route { path: [2, 5, 0, 0, 0, 0, 0, 0], len: 2 };
+        assert_eq!(
+            plan_route(&route, &nodes, &conns),
+            Err(RouteError::MalformedTopology),
+            "a missing upstream must abort, not silently pick another input"
+        );
+    }
+
+    /// R2: 连接区间越界时必须失败（对抗输入，S31）。
+    #[test]
+    fn test_r2_plan_rejects_out_of_range_connection_span() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            // 声称从下标 0 起有 5 项，但 conns 只有 1 项。
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 5),
+        ];
+        let conns = [2u8];
+        let route = Route { path: [2, 5, 0, 0, 0, 0, 0, 0], len: 2 };
+        assert_eq!(plan_route(&route, &nodes, &conns), Err(RouteError::MalformedTopology));
     }
 
 }

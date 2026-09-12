@@ -20,6 +20,10 @@
 #![no_main]
 extern crate alloc;
 
+// 批次六 R2：路由求解的设备侧（读拓扑 + 下发连接选择）。
+// 独立成模块而非塞进本文件：见 codec_route.rs 文件头说明。
+mod codec_route;
+
 use libsys::*;
 
 // ---------- 控制器 MMIO 寄存器偏移（ICH6，源自 QEMU intel-hda-defs.h）----------
@@ -1180,6 +1184,14 @@ fn run() -> Result<(), Error> {
     let mut any_codec = false;
     let mut conv_nid: Option<u32> = None;
     let mut play_cad: u32 = 0;
+
+    // ===== 批次六 R2/R3 状态 =====
+    // `r2_route`：求解成功并已下发验证的路由（None 表示未取得路由）。
+    let mut r2_route: Option<intel_hda::Route> = None;
+    // 求解是否成功。用于日志**明示**走了完整序列还是最小序列（不得静默降级）。
+    let mut r2_route_solved = true;
+    // 拓扑是否完整（无读取失败且有输出引脚）。
+    let mut r2_topology_complete = false;
     for cad in 0..4u32 {
         if sts & (1 << cad) == 0 { continue; }
         any_codec = true;
@@ -1254,6 +1266,64 @@ fn run() -> Result<(), Error> {
                     conv_nid = Some(w);
                     play_cad = cad;
                 }
+            }
+
+            // ===== 批次六 R2：读拓扑并求解路由 =====
+            //
+            // **在枚举之后、起流之前**做：路由决定音频走哪条物理路径，
+            // 必须在绑定流之前确定（R3 的绑定流也要求排在路由之后）。
+            //
+            // 求解失败**不得**退化到「假设直连」—— 计划硬性要求。
+            // 失败时如实登记，由下方据此决定是否走最小序列。
+            let topo = codec_route::read_topology(&mmio, cad, fg, wstart, wcount, None);
+            logf(format_args!(
+                "[intel-hda] R2 topology: {} nodes, {} connection entries, {} read failure(s)",
+                topo.nodes.len(),
+                topo.conns.len(),
+                topo.read_failures
+            ));
+            if topo.read_failures > 0 {
+                logf(format_args!(
+                    "[intel-hda] R2 WARN: topology is INCOMPLETE ({} read failures); route solving would be unsound",
+                    topo.read_failures
+                ));
+            }
+            if let Some(dac) = conv_nid {
+                match codec_route::solve_and_log(&topo.nodes, &topo.conns, dac as u8) {
+                    Some(route) => {
+                        // 把求解结果落到硬件：逐级 SET_CONNECT_SEL + GET_CONNECT_SEL 读回。
+                        match codec_route::apply_route(&mmio, cad, &route, &topo.nodes, &topo.conns) {
+                            Ok(n) => logf(format_args!(
+                                "[intel-hda] R2 route applied and verified: {n} selection(s)"
+                            )),
+                            Err(e) => logf(format_args!(
+                                "[intel-hda] R2 FAIL: applying route did not verify: {e:?}"
+                            )),
+                        }
+                        r2_route = Some(route);
+                    }
+                    None => {
+                        // 求解失败：如实报告，后续走最小序列（在日志中明示）。
+                        r2_route_solved = false;
+                    }
+                }
+            }
+            if codec_route::topology_is_complete(&topo) {
+                r2_topology_complete = true;
+            }
+            // 计划要求：退化必须**在日志中明示**，不得静默降级。
+            // 这里把「实际走了哪条路」一次性说清楚，避免读者从一堆 WARN 里猜。
+            if r2_route.is_some() && r2_topology_complete {
+                logf(format_args!(
+                    "[intel-hda] R2/R3 sequence: FULL (topology complete, route solved and applied)"
+                ));
+            } else {
+                logf(format_args!(
+                    "[intel-hda] R2/R3 sequence: DEGRADED (route not applied; full sequence cannot run) reason: topology_complete={} route_solved={} route_present={} (see R2 lines above)",
+                    r2_topology_complete,
+                    r2_route_solved,
+                    r2_route.is_some()
+                ));
             }
         }
     }
