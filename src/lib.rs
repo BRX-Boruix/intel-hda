@@ -486,6 +486,104 @@ impl DoubleBuffer {
 
 /// 计算 BDL 条目的字节偏移（16 字节/条：addr u64 @+0 | len u32 @+8 | flags u32 @+12）。
 pub const fn bdl_entry_offset(idx: usize) -> usize { idx * 16 }
+
+// ---------- 批次六 R2：连接列表解码 ----------
+//
+// 连接列表是路由求解的输入。它有两个**经典踩坑点**，且两者都会让驱动
+// 静默走错路径（而不是报错），故必须能被穷举测试。
+
+/// `AC_VERB_GET_CONNECT_LIST` 每个响应字里的连接项数。
+///
+/// **必须是 4，不是 8**。响应是 32 位，每个连接项占 8 位（NID 上限 127），
+/// 故一个字最多容纳 4 项。把它当成 8 项是经典错误 —— 会读出根本不存在的
+/// 连接项（半个字被当作两个 NID），求出的路径指向错误 widget。
+pub const CONNLIST_ENTRIES_PER_WORD: usize = 4;
+
+/// 从一个 `GET_CONNECT_LIST` 响应字中解出最多 4 个连接项（低字节在前）。
+///
+/// 规范 §7.3.3.4：每个连接项占 8 位，最低字节是列表的第一个条目。
+pub fn connlist_entries_from_word(word: u32) -> [u8; CONNLIST_ENTRIES_PER_WORD] {
+    [
+        (word & 0xff) as u8,
+        ((word >> 8) & 0xff) as u8,
+        ((word >> 16) & 0xff) as u8,
+        ((word >> 24) & 0xff) as u8,
+    ]
+}
+
+/// 连接列表的读取进度状态机。
+///
+/// **为何需要状态机而不是一个长度**：读取是**按字**进行的，但列表长度是
+/// **按项**的，二者不同单位。更棘手的是**奇数长度**列表的最后一个字：
+/// 它只含 1 个有效项，高 16 位放的是**长度本身**而非连接项（规范 §7.3.3.4）。
+/// 把它当成第 2 个连接项，就会在路径求解里引入一个凭空捏造的节点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnListPlan {
+    /// 连接项总条数（来自 `AC_PAR_CONNLIST_LEN` 的低 7 位）。
+    pub total: u32,
+    /// 需要读取的响应字数 = ceil(total / 4)。
+    pub words: u32,
+    /// 最后一个响应字里**有效**的连接项数（1..=4）。总长为 0 时为 0。
+    pub last_word_valid: usize,
+}
+
+/// 由连接项条数推导读取计划。
+///
+/// **S19 边界**：`total` 来自设备，可能是任何 7 位值（含 0）。
+/// `total == 0` 是合法状态（无连接列表），此时读取 0 个字 ——
+/// 必须显式处理，否则会读一个不存在的响应字，把陈旧数据当成连接项。
+pub fn connlist_plan(total: u32) -> ConnListPlan {
+    if total == 0 {
+        return ConnListPlan { total: 0, words: 0, last_word_valid: 0 };
+    }
+    let words = total.div_ceil(CONNLIST_ENTRIES_PER_WORD as u32);
+    // 末字有效项数 = total - 4*(words-1)，落在 1..=4。
+    let last = total - CONNLIST_ENTRIES_PER_WORD as u32 * (words - 1);
+    ConnListPlan { total, words, last_word_valid: last as usize }
+}
+
+/// 连接列表可能的最大项数（规范 §7.3.4.10：`AC_PAR_CONNLIST_LEN` 低 7 位）。
+pub const CONNLIST_MAX_ENTRIES: usize = 127;
+
+/// 连接列表的解码缓冲区（无分配）。
+pub type ConnListBuf = [u8; CONNLIST_MAX_ENTRIES];
+/// 从已读到的响应字序列中提取真实连接项，写入调用方提供的缓冲区。
+///
+/// **为何不返回 `Vec`**：本 crate 是 `no_std` 且库层不依赖分配器 ——
+/// 连接列表的最大长度由规范限定为 127 项，用一个定长缓冲即可容纳，
+/// 从而让解码保持**无分配**（S18：分配要有明确归属，而这里根本不需要分配）。
+///
+/// **核心职责是丢弃陷阱数据**：
+///
+/// 1. 非末字：4 项全部有效；
+/// 2. 末字：只取前 `last_word_valid` 项，**其余位（含高 16 位的长度字段）丢弃**。
+///
+/// 对**偶数**长度（4 的倍数）列表，末字 4 项全有效，长度字段不出现。
+/// 对**奇数**长度，例如 total=5：words=2，末字有效 1 项，高 16 位是长度 `5`。
+/// 若不丢弃，会读出连接项 `5` 和一个来自长度字段高字节的垃圾节点 ——
+/// 而那个垃圾节点很可能**恰好**是某个不存在的 NID，求解时静默失败或走错路径。
+///
+/// **S19 边界**：写入前检查 `out` 容量，不足则**不写并返回 0** ——
+/// 宁可让调用方看到"提取失败"，也不静默截断出一个看起来正常的短列表。
+/// 返回值是实际写入的项数。
+pub fn connlist_extract(words: &[u32], plan: ConnListPlan, out: &mut [u8]) -> usize {
+    let need = plan.total as usize;
+    if out.len() < need {
+        return 0;
+    }
+    let mut n = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        let is_last = i + 1 == words.len();
+        let take = if is_last { plan.last_word_valid } else { CONNLIST_ENTRIES_PER_WORD };
+        let entries = connlist_entries_from_word(*w);
+        for e in entries.iter().take(take) {
+            out[n] = *e;
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1155,153 @@ mod tests {
         //
         let no_pcm = decode_stream_caps(2); // 只有 AC3，无 PCM
         assert!(!no_pcm.pcm, "设备未声明 PCM 时不得起 PCM 流");
+    }
+
+    // ---------- 批次六 R2：连接列表解码 ----------
+
+    /// 提取辅助：把结果放进定长缓冲，返回实际项数。
+    fn extract_vec(words: &[u32], plan: ConnListPlan) -> alloc_shim::Buf {
+        let mut buf = [0u8; CONNLIST_MAX_ENTRIES];
+        let n = connlist_extract(words, plan, &mut buf);
+        let mut out = alloc_shim::Buf::new();
+        out.extend(&buf[..n]);
+        out
+    }
+
+    /// 最小动态数组替代（库层无分配器，测试里也就不用 `Vec`）。
+    mod alloc_shim {
+        #[derive(Debug, PartialEq, Eq)]
+        pub struct Buf {
+            data: [u8; super::CONNLIST_MAX_ENTRIES],
+            len: usize,
+        }
+        impl Buf {
+            pub fn new() -> Self { Buf { data: [0; super::CONNLIST_MAX_ENTRIES], len: 0 } }
+            pub fn extend(&mut self, s: &[u8]) {
+                for b in s {
+                    self.data[self.len] = *b;
+                    self.len += 1;
+                }
+            }
+            pub fn len(&self) -> usize { self.len }
+            pub fn as_slice(&self) -> &[u8] { &self.data[..self.len] }
+        }
+    }
+
+    /// R2: 每个响应字含 **4** 个连接项，不是 8。
+    ///
+    /// 响应是 32 位、每项 8 位，故上限就是 4。把 8 当作事实会读出半个字，
+    /// 于是每个连接项都被拆成一个真实 NID 加一个垃圾 NID。
+    #[test]
+    fn test_r2_connlist_word_holds_four_entries_not_eight() {
+        let word = 0x0a0b0c0du32;
+        let e = connlist_entries_from_word(word);
+        assert_eq!(e.len(), 4, "one 32-bit response holds exactly four 8-bit entries");
+        assert_eq!(e, [0x0d, 0x0c, 0x0b, 0x0a], "low byte is the first entry");
+    }
+
+    /// R2: 读取计划按 **项数** 推导 **字数**，单位不同必须换算。
+    #[test]
+    fn test_r2_connlist_plan_converts_entries_to_words() {
+        assert_eq!(connlist_plan(1).words, 1);
+        assert_eq!(connlist_plan(4).words, 1);
+        assert_eq!(connlist_plan(5).words, 2, "five entries need two words");
+        assert_eq!(connlist_plan(8).words, 2);
+        assert_eq!(connlist_plan(9).words, 3);
+    }
+
+    /// R2: 空连接列表是合法状态，必须读 **0** 个字。
+    ///
+    /// 若漏掉这个分支，就会去读一个并不存在的响应字，
+    /// 把设备返回的陈旧数据当成连接项。
+    #[test]
+    fn test_r2_zero_length_connlist_reads_no_words() {
+        let p = connlist_plan(0);
+        assert_eq!(p.total, 0);
+        assert_eq!(p.words, 0, "an empty list must not cause a read");
+        assert_eq!(p.last_word_valid, 0);
+        assert_eq!(extract_vec(&[], p).len(), 0);
+    }
+
+    /// R2: **奇数长度**列表的末字高位是长度，不是连接项，必须丢弃。
+    ///
+    /// 这是计划点名的经典踩坑点。total=5 时 words=2，末字只含 1 个有效项，
+    /// 高 16 位放长度 5。若不丢弃，会解析出连接项 5 和垃圾节点。
+    #[test]
+    fn test_r2_odd_length_last_word_length_field_is_discarded() {
+        let plan = connlist_plan(5);
+        assert_eq!(plan.words, 2);
+        assert_eq!(plan.last_word_valid, 1, "the last word carries exactly one entry");
+        // 第 1 个字：4 个真实连接项 0x10..0x13。
+        // 第 2 个字：低字节是第 5 个连接项 0x14，**高 16 位是长度 5**。
+        let words = [0x13121110u32, 0x0005_0014u32];
+        let got = extract_vec(&words, plan);
+        assert_eq!(
+            got.as_slice(),
+            &[0x10, 0x11, 0x12, 0x13, 0x14],
+            "the high half of the last word is a length field, not connections"
+        );
+    }
+
+    /// R2: 末字只取低 `last_word_valid` 个字节，长度字段不论落在哪都丢弃。
+    #[test]
+    fn test_r2_last_word_takes_only_low_valid_bytes() {
+        let plan = connlist_plan(6);
+        assert_eq!(plan.words, 2);
+        assert_eq!(plan.last_word_valid, 2);
+        let words = [0x13121110u32, 0x0006_1514u32];
+        assert_eq!(extract_vec(&words, plan).as_slice(), &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15]);
+    }
+
+    /// R2: 长度为 4 的倍数时末字 4 项全有效，长度字段不出现。
+    #[test]
+    fn test_r2_multiple_of_four_uses_all_entries_in_last_word() {
+        let plan = connlist_plan(4);
+        assert_eq!(plan.words, 1);
+        assert_eq!(plan.last_word_valid, 4);
+        assert_eq!(extract_vec(&[0x13121110u32], plan).as_slice(), &[0x10, 0x11, 0x12, 0x13]);
+    }
+
+    /// R2: 提取结果长度必须**恰好**等于声明条数（对抗输入）。
+    ///
+    /// 逐条覆盖 0..=17 全部边界（含跨字、满字、空表、奇数尾）。
+    #[test]
+    fn test_r2_extracted_length_always_matches_declared_total() {
+        for total in 0u32..=17 {
+            let plan = connlist_plan(total);
+            let mut words = [0u32; 8];
+            for w in 0..plan.words as usize {
+                let base = (w * CONNLIST_ENTRIES_PER_WORD) as u8;
+                words[w] = u32::from_le_bytes([
+                    base.wrapping_add(1),
+                    base.wrapping_add(2),
+                    base.wrapping_add(3),
+                    base.wrapping_add(4),
+                ]);
+            }
+            let got = extract_vec(&words[..plan.words as usize], plan);
+            assert_eq!(
+                got.len(),
+                total as usize,
+                "total={total}: extracted {} entries but {total} were declared",
+                got.len()
+            );
+        }
+    }
+
+    /// R2: 输出缓冲不足时**不静默截断**，必须返回 0（S09/S19）。
+    ///
+    /// 截断会产出一个"看起来正常但少几项"的连接列表，
+    /// 于是路由求解在一个残缺的图上搜索，结果不可信却无从察觉。
+    #[test]
+    fn test_r2_short_output_buffer_refuses_rather_than_truncating() {
+        let plan = connlist_plan(5);
+        let words = [0x13121110u32, 0x0005_0014u32];
+        let mut small = [0u8; 3];
+        assert_eq!(
+            connlist_extract(&words, plan, &mut small),
+            0,
+            "a buffer that cannot hold the whole list must be refused, not truncated"
+        );
     }
 }
