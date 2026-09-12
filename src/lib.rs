@@ -584,6 +584,195 @@ pub fn connlist_extract(words: &[u32], plan: ConnListPlan, out: &mut [u8]) -> us
     n
 }
 
+
+// ---------- 批次六 R2：路由求解 ----------
+//
+// 求解「从某个 DAC 出发，经过哪些 widget，最终到达哪个输出引脚」的路径。
+// 这是纯图搜索 —— 输入是拓扑（谁连到谁）与每个节点的类型/能力，输出是节点链。
+// 把它放在库里而非 main.rs，就能在**没有设备**的条件下用合成拓扑穷举验证
+// 搜索与筛选取舍（S23/S29）。
+
+/// 路由求解时对单个节点的描述（由驱动读 codec 得到后填入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteNode {
+    /// 节点 ID（NID）。
+    pub nid: u8,
+    /// widget 类型（`WIDGET_*`）。
+    pub widget_type: u32,
+    /// `AC_PAR_PIN_CAP` 的 OUT 位（仅对 Pin 有意义）。
+    pub pin_out_capable: bool,
+    /// 连接项条数（0 表示无连接列表）。
+    pub conn_count: u8,
+    /// 指向连接项数组的**起始下标**。
+    ///
+    /// **为何用下标而非内嵌数组**：本 crate 无分配器、节点数也不固定；
+    /// 把连接项集中放在一个扁平数组里、节点只持有起点与条数，既无分配
+    /// 也无嵌套，且避免了结构自引用（S15 单点定义）。
+    pub conn_start: usize,
+}
+
+/// 路由求解失败的**具体原因**（不得退化成笼统的 None）。
+///
+/// **为何必须区分原因**：计划明确要求「找不到路径时如实报错，不得退化到
+/// 『假设直连』」。笼统失败无法区分「拓扑里确实没有输出引脚」与
+/// 「有引脚但连不到这个 DAC」—— 前者可能是设备本就没接扬声器（可以放弃），
+/// 后者更可能是驱动读错了连接列表（应当报错排查）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteError {
+    /// 拓扑里没有任何声明了 OUT 能力的 Pin Complex。
+    NoOutputPin,
+    /// 有输出引脚，但从给定 DAC 出发无法到达任何一个。
+    Unreachable,
+    /// 起点 NID 不在拓扑里。
+    StartNotFound,
+    /// 拓扑自相矛盾（例如连接项指向不存在的 NID）。
+    MalformedTopology,
+}
+
+/// 路由的最大跳数。
+///
+/// 规范中一条播放路径典型长度是 3（DAC 到 Mixer 到 Pin），复杂拓扑可能到
+/// 4 至 5。取 8 留足余量且仍能放进栈上（无分配器环境）。
+pub const ROUTE_MAX_HOPS: usize = 8;
+
+/// 一条求解出的路由：从 DAC 到输出引脚的完整节点链。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// 节点链，`[0]` 是 DAC（起点），末项是输出引脚。
+    pub path: [u8; ROUTE_MAX_HOPS],
+    /// `path` 中有效项数。
+    pub len: usize,
+}
+
+impl Route {
+    /// 节点链切片。
+    pub fn nodes(&self) -> &[u8] {
+        &self.path[..self.len]
+    }
+    /// 终点（输出引脚）。
+    pub fn end(&self) -> u8 {
+        self.path[self.len - 1]
+    }
+}
+
+/// 在拓扑中查一个节点。
+fn route_find(nodes: &[RouteNode], nid: u8) -> Option<&RouteNode> {
+    nodes.iter().find(|n| n.nid == nid)
+}
+
+/// 该节点是否为可用的输出引脚（Pin Complex 且声明 OUT 能力）。
+///
+/// **两个条件缺一不可**：只看类型会把不支持的引脚算进来，
+/// 只看能力位会把声明了 OUT 位的 Mixer 误当成终点。
+pub fn is_output_pin(n: &RouteNode) -> bool {
+    n.widget_type == WIDGET_PIN_COMPLEX && n.pin_out_capable
+}
+
+/// 求解从 `target_dac` 到某个输出引脚的路径。
+///
+/// **为何是逆向搜索**：连接列表的语义是「本 widget 的**输入**来自哪些 NID」
+/// —— 即 `A.conn` 列出的是**喂给 A 的源**。故从 Pin 出发沿其连接列表回溯，
+/// 方向与连接列表语义一致，无需构造反向索引。计划描述的「从候选 Pin 沿
+/// 连接列表逐级查」正是这个方向。
+///
+/// **必须防环**：真实 codec 偶有环，损坏的连接列表也可能造环。
+/// 无 visited 位集时，成环会让搜索挂死而不是失败 —— 那是最糟的失败模式。
+pub fn solve_route(
+    nodes: &[RouteNode],
+    conns: &[u8],
+    target_dac: u8,
+) -> Result<Route, RouteError> {
+    if route_find(nodes, target_dac).is_none() {
+        return Err(RouteError::StartNotFound);
+    }
+    // 先校验连接项不越界、且都指向存在的 NID。
+    // 指向不存在 NID 的拓扑是自相矛盾的，必须报错而不是在搜索中静默忽略
+    // （否则表象是 Unreachable，会把排查方向引偏）。
+    for n in nodes {
+        let s = n.conn_start;
+        let e = s + n.conn_count as usize;
+        if e > conns.len() {
+            return Err(RouteError::MalformedTopology);
+        }
+        for c in &conns[s..e] {
+            if route_find(nodes, *c).is_none() {
+                return Err(RouteError::MalformedTopology);
+            }
+        }
+    }
+    let mut any_out_pin = false;
+    for pin in nodes.iter().filter(|n| is_output_pin(n)) {
+        any_out_pin = true;
+        if let Some(r) = route_backtrack(nodes, conns, pin.nid, target_dac) {
+            return Ok(r);
+        }
+    }
+    if any_out_pin { Err(RouteError::Unreachable) } else { Err(RouteError::NoOutputPin) }
+}
+
+/// 从 `from` 沿连接列表回溯寻找 `target`，找到则返回**正向**节点链。
+///
+/// `visited` 是 NID 位集（NID 上限 127，故 16 字节足够），防环。
+/// 用显式栈而非递归：无分配器环境里不应依赖栈深度假设。
+fn route_backtrack(
+    nodes: &[RouteNode],
+    conns: &[u8],
+    from: u8,
+    target: u8,
+) -> Option<Route> {
+    let mut stack_nid = [0u8; ROUTE_MAX_HOPS];
+    let mut stack_next = [0usize; ROUTE_MAX_HOPS];
+    let mut visited = [0u8; 16];
+
+    stack_nid[0] = from;
+    stack_next[0] = 0;
+    visited[(from >> 3) as usize] |= 1 << (from & 7);
+    let mut depth = 1usize;
+
+    loop {
+        if depth == 0 {
+            return None;
+        }
+        let cur = stack_nid[depth - 1];
+        if cur == target {
+            // 栈内是逆序链（Pin 到 DAC），反转成正向。
+            let mut r = Route { path: [0u8; ROUTE_MAX_HOPS], len: depth };
+            let mut i = 0usize;
+            while i < depth {
+                r.path[i] = stack_nid[depth - 1 - i];
+                i += 1;
+            }
+            return Some(r);
+        }
+        let node = match route_find(nodes, cur) {
+            Some(n) => n,
+            None => return None,
+        };
+        let mut advanced = false;
+        while stack_next[depth - 1] < node.conn_count as usize {
+            let idx = node.conn_start + stack_next[depth - 1];
+            stack_next[depth - 1] += 1;
+            let next = conns[idx];
+            if visited[(next >> 3) as usize] & (1 << (next & 7)) != 0 {
+                continue;
+            }
+            if depth >= ROUTE_MAX_HOPS {
+                // 超过最大跳数：不做无根据的深搜，如实放弃该分支。
+                continue;
+            }
+            visited[(next >> 3) as usize] |= 1 << (next & 7);
+            stack_nid[depth] = next;
+            stack_next[depth] = 0;
+            depth += 1;
+            advanced = true;
+            break;
+        }
+        if !advanced {
+            depth -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1304,4 +1493,209 @@ mod tests {
             "a buffer that cannot hold the whole list must be refused, not truncated"
         );
     }
+
+    // ---------- 批次六 R2：路由求解 ----------
+
+    /// 构造一个节点。
+    fn node(nid: u8, t: u32, out_cap: bool, start: usize, count: u8) -> RouteNode {
+        RouteNode { nid, widget_type: t, pin_out_capable: out_cap, conn_count: count, conn_start: start }
+    }
+
+    /// 按 NID 取节点（测试用）。
+    fn node_by_nid(nodes: &[RouteNode], nid: u8) -> RouteNode {
+        *nodes.iter().find(|n| n.nid == nid).expect("node must exist")
+    }
+
+    /// R2: 典型三段拓扑 DAC(2) 到 Mixer(4) 到 Pin(5)，求解应为完整链。
+    #[test]
+    fn test_r2_solves_three_hop_path_dac_to_pin() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(4, super::WIDGET_AUDIO_MIXER, false, 0, 1),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 1, 1),
+        ];
+        // Mixer(4) 的输入来自 DAC(2)；Pin(5) 的输入来自 Mixer(4)。
+        let conns = [2u8, 4u8];
+        let r = solve_route(&nodes, &conns, 2).expect("path must be found");
+        assert_eq!(r.nodes(), &[2, 4, 5], "chain must run from DAC through Mixer to Pin");
+        assert_eq!(r.end(), 5, "the chain must terminate at the output pin");
+    }
+
+    /// R2: 起点必须是 DAC、终点必须是 Pin（计划验收条件）。
+    #[test]
+    fn test_r2_path_ends_at_output_pin_and_starts_at_dac() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        let conns = [2u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        assert_eq!(r.nodes()[0], 2);
+        assert!(
+            is_output_pin(&node_by_nid(&nodes, r.end())),
+            "the last node must be an output-capable pin"
+        );
+    }
+
+    /// R2: 没有任何 OUT 能力的引脚时，必须报 NoOutputPin 而非笼统失败。
+    #[test]
+    fn test_r2_no_output_pin_is_reported_distinctly() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            // 这个 Pin 只能作输入（麦克风），不能作输出。
+            node(5, super::WIDGET_PIN_COMPLEX, false, 0, 1),
+        ];
+        let conns = [2u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::NoOutputPin));
+    }
+
+    /// R2: 有输出引脚但连不到该 DAC 时，必须报 Unreachable。
+    ///
+    /// 这是与 NoOutputPin 分开的关键：两者排查方向完全不同。
+    #[test]
+    fn test_r2_unreachable_dac_is_reported_distinctly() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(3, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        // Pin 只连到 DAC(3)，而我们要找 DAC(2)。
+        let conns = [3u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::Unreachable));
+        // 反过来 DAC(3) 是可以到达的，证明失败确实来自可达性而非别的原因。
+        assert!(solve_route(&nodes, &conns, 3).is_ok());
+    }
+
+    /// R2: 起点不在拓扑里时如实报错。
+    #[test]
+    fn test_r2_unknown_start_is_reported() {
+        let nodes = [node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1)];
+        let conns = [9u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::StartNotFound));
+    }
+
+    /// R2: 连接项指向不存在的 NID 时，拓扑自相矛盾，必须报错。
+    ///
+    /// 若不检查，搜索会静默忽略该分支，最终报 Unreachable，
+    /// 把「驱动读错了连接列表」误导成「设备没接扬声器」。
+    #[test]
+    fn test_r2_dangling_connection_is_malformed_not_unreachable() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        // Pin 连到 NID 99，但 99 不在拓扑里。
+        let conns = [99u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::MalformedTopology));
+    }
+
+    /// R2: 成环拓扑不得导致死循环（对抗输入，S31）。
+    ///
+    /// 真实 codec 偶有环，且损坏的连接列表也可能造环。
+    /// 没有 visited 位集时这个测试会挂死而不是失败，那是最糟的失败模式。
+    #[test]
+    fn test_r2_cyclic_topology_terminates() {
+        // 4 与 5 互相连接成环，且都到不了 DAC(2)。
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(4, super::WIDGET_AUDIO_MIXER, false, 0, 1),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 1, 1),
+        ];
+        let conns = [5u8, 4u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::Unreachable));
+    }
+
+    /// R2: 自环（节点把自己列为输入）同样必须终止。
+    #[test]
+    fn test_r2_self_loop_terminates() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        let conns = [5u8];
+        assert_eq!(solve_route(&nodes, &conns, 2), Err(RouteError::Unreachable));
+    }
+
+    /// R2: 多引脚时选择能到达的那一个，而不是死盯第一个。
+    ///
+    /// QEMU 与真机常有多个引脚（扬声器、耳机、HDMI），只有部分连到当前 DAC。
+    #[test]
+    fn test_r2_picks_a_reachable_pin_among_several() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(3, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            // 第一个输出引脚连到 DAC(3)，不是我们要找的。
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+            // 第二个输出引脚连到 DAC(2)，正是目标。
+            node(6, super::WIDGET_PIN_COMPLEX, true, 1, 1),
+        ];
+        let conns = [3u8, 2u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        assert_eq!(r.nodes(), &[2, 6], "must pick the pin that actually reaches the DAC");
+    }
+
+    /// R2: 非 Pin 的 widget 即使标了 out_capable 也不算输出引脚。
+    ///
+    /// 判据必须是「类型是 Pin Complex」且「声明 OUT 能力」两个条件的合取，
+    /// 只看其一都会把 Mixer 之类误当成终点。
+    #[test]
+    fn test_r2_only_pin_complex_counts_as_output_pin() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            // 一个声明了 OUT 能力、但类型是 Mixer 的节点，不是输出引脚。
+            node(4, super::WIDGET_AUDIO_MIXER, true, 0, 1),
+        ];
+        let conns = [2u8];
+        assert_eq!(
+            solve_route(&nodes, &conns, 2),
+            Err(RouteError::NoOutputPin),
+            "a mixer claiming OUT capability is still not a pin"
+        );
+    }
+
+    /// R2: 直接相连（一跳）也必须求解成功。
+    #[test]
+    fn test_r2_direct_dac_to_pin_is_one_hop() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 0, 1),
+        ];
+        let conns = [2u8];
+        let r = solve_route(&nodes, &conns, 2).unwrap();
+        assert_eq!(r.nodes(), &[2, 5]);
+    }
+
+
+    /// R2: visited 位集必须真正生效 —— 环不得吃掉深度预算而让目标变得不可达。
+    ///
+    /// **为何需要这条测试**：变异测试发现，删掉 visited 判断后原有全部测试仍通过。
+    /// 原因是原来的环测试里 `ROUTE_MAX_HOPS` 兜住了死循环，于是**两个机制
+    /// 一个在起作用、另一个从未被证明有用**。
+    ///
+    /// 这里构造一个「无 visited 就会给出错误答案」的拓扑：
+    ///
+    /// - Pin(5) 的输入 = {4}（先给 Mixer(4)）；
+    /// - Mixer(4) 的输入 = {4, 2}（**先自环，再连目标 DAC(2)**）。
+    ///
+    /// 有 visited 时：4 已访问，跳过自环，下一个连接项就是 2，成功返回 `[2,5]`。
+    /// 无 visited 时：会把 4 反复压栈，直到 depth 达到 `ROUTE_MAX_HOPS`,
+    /// 此后所有分支被 `depth >= ROUTE_MAX_HOPS` 拒绝，整个搜索错误地返回
+    /// `Unreachable` —— 尽管路径明明存在。
+    ///
+    /// 这条断言因此**精确区分**了 visited 与深度上限这两个机制。
+    #[test]
+    fn test_r2_cycle_must_not_consume_the_hop_budget() {
+        let nodes = [
+            node(2, super::WIDGET_AUDIO_OUTPUT, false, 0, 0),
+            // Mixer(4) 先自环、再连目标。
+            node(4, super::WIDGET_AUDIO_MIXER, false, 0, 2),
+            node(5, super::WIDGET_PIN_COMPLEX, true, 2, 1),
+        ];
+        let conns = [4u8, 2u8, 4u8];
+        let r = solve_route(&nodes, &conns, 2).expect("the path exists and must be found");
+        // 4 是路径上的**真实**中间节点（音频确实经 Mixer(4) 到 Pin(5)），
+        // 这里要断言的是「自环没有被走下去」，而不是「4 不在链上」。
+        assert_eq!(r.nodes(), &[2, 4, 5], "the self-loop must be skipped, not descended into");
+    }
+
 }
