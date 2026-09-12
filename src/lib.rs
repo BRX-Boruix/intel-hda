@@ -202,17 +202,43 @@ pub fn decode_pin_caps(resp: u32) -> PinCaps {
 // ---------- AC_PAR_AMP_OUT_CAP (0x12)：输出放大器能力 ----------
 
 /// 输出放大器能力（规范 §7.3.4.14）。
+///
+/// **位域（HDA 1.0a §7.3.4.14）**：
+///
+/// | 位 | 字段 |
+/// |---|---|
+/// | 6:0 | OFFSET（7 位） |
+/// | 7 | 保留 |
+/// | 13:8 | NUM_STEPS（6 位） |
+/// | 15:14 | 保留 |
+///
+/// **本结构此前的解码是错的，由批次六实测发现并修正。** 记录证据以免回退：
+///
+/// QEMU hda-output 的 DAC(node 2) 实测：
+///   AMP_OUT_CAP = 0x80034a4a
+///   GET_AMP_GAIN_MUTE（idx 0/1 x 左右声道 四种组合）**全部**返回 0x4a
+///
+/// 由「四种组合同值」可知该模型只有一个增益寄存器；0x4a = 74 既是
+/// CAP 的 bit6:0，也是当前增益字段 —— 即设备默认停在 OFFSET 处（0 dB 衰减），
+/// 这是唯一自洽的解释。故：
+///   OFFSET = 0x4a = 74，NUM_STEPS = (0x4a4a >> 8) & 0x3f = 10。
+///
+/// 旧解码为 num_steps = (resp >> 3) & 0xf（bit3..6），把 OFFSET 的低位
+/// 当成了步数。在本设备上它**碰巧**给出 9，而正确值是 10，
+/// 且有效增益上界 NUM_STEPS-1 = 9 **恰好等于**那个错误值 ——
+/// 于是「看起来能跑」。这正是最危险的一类 bug：错误的位域被巧合掩盖。
+/// 反证：旧解码若成立，范围是 0..8，而实测当前增益字段是 74，超出 8 倍。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AmpOutCaps {
-    /// bit0：存在偏移（offset）。
+    /// OFFSET 是否存在（有效）。规范：NUM_STEPS > 1 时 OFFSET 有意义。
     pub has_offset: bool,
-    /// bit1..2：步长编码（0=1dB, 1=2dB, 2=4dB, 3=保留）。
-    pub step_code: u32,
-    /// bit3..6：可调步数。
+    /// OFFSET 值（bit6:0）—— **如实反映 wire 值**，不做语义裁剪。
+    pub offset: u32,
+    /// bit13:8：可调步数。
     pub num_steps: u32,
     /// bit7：支持静音。
     pub mute_capable: bool,
-    /// bit8..12：输入放大器能力（此处不展开，保留原始位）。
+    /// 输入放大器能力（此处不展开，保留原始位）。
     pub input_amp_raw: u32,
 }
 
@@ -222,10 +248,16 @@ pub struct AmpOutCaps {
 /// （QEMU 非 mixer 版即 `QEMU_HDA_AMP_NONE`）。此时驱动**不得**假设"能调音量"
 /// 而去执行 `SET_AMP_GAIN_MUTE`——那是在对未声明的能力下命令。
 pub fn decode_amp_out_caps(resp: u32) -> AmpOutCaps {
+    // **只做位提取，不做语义裁剪**（S24 单一职责）：
+    // 「OFFSET 在 NUM_STEPS <= 1 时无意义」是语义判断，属 amp_gain_range 的职责。
+    // 解码函数若自作主张清零，会让读取到的原始事实丢失，
+    // 也使得「解码是否正确」无法独立于「语义是否正确」被检验。
+    let num_steps = (resp >> 8) & 0x3f;
+    let offset = resp & 0x7f;
     AmpOutCaps {
-        has_offset: resp & 1 != 0,
-        step_code: (resp >> 1) & 0x3,
-        num_steps: (resp >> 3) & 0xf,
+        has_offset: num_steps > 1 && offset != 0,
+        offset,
+        num_steps,
         mute_capable: resp & (1 << 7) != 0,
         input_amp_raw: resp & 0xf00,
     }
@@ -243,11 +275,10 @@ pub fn amp_step_to_db(code: u32) -> Option<u32> {
 
 /// 该放大器能力是否为"未声明"（全零）。
 pub fn amp_caps_undeclared(caps: &AmpOutCaps) -> bool {
-    !caps.has_offset
-        && caps.step_code == 0
-        && caps.num_steps == 0
-        && !caps.mute_capable
-        && caps.input_amp_raw == 0
+    // **不得把 step_code 计入**：它已不是从响应解出的位（AMP_OUT_CAP 规范里
+    // 没有步长编码字段），把它纳入判据会让本函数恒为 false —— 这正是
+    // 批次六修正位域时暴露出的连带缺陷。
+    caps.num_steps == 0 && caps.offset == 0 && !caps.mute_capable && caps.input_amp_raw == 0
 }
 
 // ---------- widget 能力（AC_PAR_AUDIO_WIDGET_CAP, 0x09）----------
@@ -798,6 +829,13 @@ pub const AC_VERB_GET_AMP_GAIN_MUTE: u32 = 0x0b00;
 pub const AC_VERB_SET_PIN_WIDGET_CONTROL: u32 = 0x0707;
 /// 设置 EAPD 与平衡使能（`AC_VERB_SET_EAPD_BTLENABLE`）。
 pub const AC_VERB_SET_EAPD_BTLENABLE: u32 = 0x070c;
+/// 读回引脚控制（`AC_VERB_GET_PIN_WIDGET_CONTROL`）。
+///
+/// **为何必须有读回**：codec 对越界或不支持的 payload 常常**静默忽略**，
+/// 不读回就无从发现「设了但没生效」。
+pub const AC_VERB_GET_PIN_WIDGET_CONTROL: u32 = 0x0f07;
+/// 读回 EAPD 与平衡使能（`AC_VERB_GET_EAPD_BTLENABLE`）。
+pub const AC_VERB_GET_EAPD_BTLENABLE: u32 = 0x0f0c;
 
 // —— 电源状态（规范 §7.3.3.10）——
 
@@ -888,20 +926,24 @@ pub struct AmpGainRange {
 /// **最大衰减**，写 0 等于把音量关到最小 —— 而回读会显示「增益已设置」，
 /// 完全没有错误迹象。计划对此有明确警告。
 pub fn amp_gain_range(caps: &AmpOutCaps) -> AmpGainRange {
-    let offset = if caps.has_offset { caps.num_steps as i32 } else { 0 };
+    // **语义判断放在这里，而不是解码函数里**（S24）。
+    // NUM_STEPS <= 1 时没有可偏移的档位，OFFSET 无意义，按 0 处理。
+    let offset = if caps.num_steps > 1 { caps.offset as i32 } else { 0 };
     AmpGainRange { offset, num_steps: caps.num_steps }
 }
 
 /// 把「最大增益」编成增益字段值。
 ///
-/// 最大增益对应的字段值就是 `NUM_STEPS`（OFFSET 存在时即 `NUM_STEPS - 0`，
-/// 不存在时即范围上界）。返回 `None` 表示能力未声明（`NUM_STEPS == 0`）——
-/// 此时**不下命令**，如实报告「该 widget 无输出放大器能力」。
+/// 增益字段的取值集合是 `0..NUM_STEPS-1`（共 NUM_STEPS 档），
+/// 故**最大增益对应字段 `NUM_STEPS - 1`**。
+///
+/// 返回 `None` 表示能力未声明（`NUM_STEPS == 0`）—— 此时**不下命令**，
+/// 如实报告「该 widget 无输出放大器能力」。
 pub fn amp_max_gain_field(caps: &AmpOutCaps) -> Option<u32> {
     if amp_caps_undeclared(caps) || caps.num_steps == 0 {
         return None;
     }
-    Some(caps.num_steps)
+    Some(caps.num_steps - 1)
 }
 
 /// 从 `GET_AMP_GAIN_MUTE` 响应取出增益字段（bit0..6）。
@@ -1013,6 +1055,144 @@ pub fn plan_route(route: &Route, nodes: &[RouteNode], conns: &[u8]) -> Result<Ro
         i += 1;
     }
     Ok(plan)
+}
+
+
+// ---------- 批次六 R3：引脚/电源/增益的**决策逻辑** ----------
+//
+// 与 R2 一样，把「该不该下这个命令、下什么值、读回什么算成功」抽成纯逻辑，
+// I/O 留在设备侧。理由相同：真正易错的是**能力门禁与位域推导**，
+// 而它们恰恰可以在没有设备的条件下穷举（S23/S29）。
+
+/// 一个 widget 的 R3 相关能力（由 `AC_PAR_*` 读出后填入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeCapability {
+    /// widget 类型。
+    pub widget_type: u32,
+    /// 是否声明了输出放大器能力（`AMP_OUT_CAP` 非全零）。
+    pub has_out_amp: bool,
+    /// 输出放大器能力（未声明时无意义）。
+    pub out_amp: AmpOutCaps,
+    /// 引脚能力（仅 Pin Complex 有意义）。
+    pub pin: PinCaps,
+    /// 是否有电源状态控制（规范：多数 widget 有；DAC/Pin 恒有）。
+    pub has_power: bool,
+}
+
+/// 一条要下发的 R3 动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum R3Action {
+    /// 上电到 D0。
+    PowerUp,
+    /// 设置输出放大器增益（左/右声道各一）。
+    SetOutAmpGain { left: u32, right: u32 },
+    /// 使能输出引脚（`SET_PIN_WIDGET_CONTROL` = OUT_ENABLE）。
+    EnableOutputPin,
+    /// 使能 EAPD。
+    EnableEapd,
+}
+
+/// 一条动作的**理由或跳过原因**。
+///
+/// **为何要记录「为何不做」**：计划要求退化必须显式。只记录「做了什么」
+/// 会让读者无法区分「不需要做」与「忘了做」—— 两者在输出上无法区分，
+/// 这正是批次五 M6 探测器踩过的坑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum R3Step {
+    /// 应当执行该动作。
+    Do(R3Action),
+    /// 跳过该动作，并给出**具体原因**。
+    Skip(SkipReason),
+}
+
+/// 跳过某项动作的具体原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// 该 widget 未声明所需能力。
+    CapabilityNotDeclared,
+    /// 该 widget 的能力不支持该动作（如输入引脚不能使能输出）。
+    CapabilityNotApplicable,
+    /// 该动作不属于此 widget 类型。
+    NotApplicableToType,
+}
+
+/// 为**输出转换器（DAC）**规划 R3 动作序列。
+///
+/// DAC 需要：上电 + 设置输出放大器增益到**最大**（计划：绝不写 0）。
+///
+/// **为何增益取最大**：本驱动的目标是「出声」。增益字段 0 在 OFFSET != 0 时
+/// 表示最大衰减（等于静音）；即便 OFFSET == 0，0 也是最小音量。
+/// 取 `NUM_STEPS` 才是最大增益，且它是从能力反推的、不是硬编码。
+pub fn plan_dac_actions(cap: &NodeCapability) -> [Option<R3Step>; 3] {
+    let mut out: [Option<R3Step>; 3] = [None; 3];
+    let mut n = 0usize;
+    if cap.has_power {
+        out[n] = Some(R3Step::Do(R3Action::PowerUp));
+    } else {
+        out[n] = Some(R3Step::Skip(SkipReason::CapabilityNotDeclared));
+    }
+    n += 1;
+    // 增益：必须从能力反推。
+    match amp_max_gain_field(&cap.out_amp) {
+        Some(g) => {
+            out[n] = Some(R3Step::Do(R3Action::SetOutAmpGain { left: g, right: g }));
+        }
+        None => {
+            // 能力未声明（QEMU 的 node 4 即如此）：**不下命令**。
+            out[n] = Some(R3Step::Skip(SkipReason::CapabilityNotDeclared));
+        }
+    }
+    n += 1;
+    let _ = n;
+    out
+}
+
+/// 为**引脚**规划 R3 动作序列。
+///
+/// 引脚需要：上电 + （若声明 OUT 能力）使能输出 + （若声明 EAPD）使能 EAPD。
+///
+/// **能力门禁不是形式**：QEMU 的 node 3 声明 IN_CAP 而非 OUT_CAP，
+/// 对它写 OUT_ENABLE 语义上是错的；且它的 PIN_CAP 未声明 EAPD，
+/// 写 EAPD 就是往未声明的能力下命令。两者都必须**跳过并记录原因**。
+pub fn plan_pin_actions(cap: &NodeCapability) -> [Option<R3Step>; 3] {
+    let mut out: [Option<R3Step>; 3] = [None; 3];
+    if cap.has_power {
+        out[0] = Some(R3Step::Do(R3Action::PowerUp));
+    } else {
+        out[0] = Some(R3Step::Skip(SkipReason::CapabilityNotDeclared));
+    }
+    if cap.widget_type != WIDGET_PIN_COMPLEX {
+        out[1] = Some(R3Step::Skip(SkipReason::NotApplicableToType));
+        out[2] = Some(R3Step::Skip(SkipReason::NotApplicableToType));
+        return out;
+    }
+    if cap.pin.out_capable {
+        out[1] = Some(R3Step::Do(R3Action::EnableOutputPin));
+    } else {
+        out[1] = Some(R3Step::Skip(SkipReason::CapabilityNotApplicable));
+    }
+    if cap.pin.eapd_capable {
+        out[2] = Some(R3Step::Do(R3Action::EnableEapd));
+    } else {
+        out[2] = Some(R3Step::Skip(SkipReason::CapabilityNotDeclared));
+    }
+    out
+}
+
+/// 读回校验：`GET_POWER_STATE` 的实际状态是否已是 D0。
+///
+/// **必须读实际位（bit0..1）**：规范允许设备延迟上电，读设定位（bit2..3）
+/// 会看到自己刚写下去的值，从而在设备**尚未上电**时报成功。
+pub fn power_up_confirmed(resp: u32) -> bool {
+    power_state_actual(resp) == POWER_STATE_D0
+}
+
+/// 读回校验：`GET_AMP_GAIN_MUTE` 是否确认了期望的增益且**未静音**。
+///
+/// **两个条件都要**：只查增益会让「增益对了但静音位为 1」通过校验，
+/// 而那正是最隐蔽的无声故障。
+pub fn amp_setting_confirmed(resp: u32, expected_gain: u32) -> bool {
+    amp_get_gain_field(resp) == (expected_gain & 0x7f) && !amp_get_mute(resp)
 }
 
 #[cfg(test)]
@@ -1391,22 +1571,33 @@ mod tests {
 
     #[test]
     fn amp_out_caps_decode_each_field() {
-        // offset(bit0) + step(bit1..2) + num_steps(bit3..6) + mute(bit7)
-        let resp = 1u32 | (1 << 1) | (3 << 3) | (1 << 7);
-        let c = decode_amp_out_caps(resp);
+        // **位域经批次六实测修正**：offset=bit6:0, mute=bit7, num_steps=bit13:8。
+        // 用 QEMU 实测值 0x80034a4a 作为主要锚点。
+        let real = decode_amp_out_caps(0x8003_4a4a);
+        assert_eq!(real.offset, 0x4a, "OFFSET = bit6:0 = 0x4a = 74");
+        assert!(real.has_offset, "OFFSET 非零即有偏移");
+        assert_eq!(real.num_steps, 10, "NUM_STEPS = bit13:8 = 0x0a = 10");
+        assert!(!real.mute_capable, "bit7 = 0 -> 不支持静音");
+        // 合成的组合值：offset=1, mute=1, steps=5。
+        let c = decode_amp_out_caps(1u32 | (1 << 7) | (5 << 8));
+        assert_eq!(c.offset, 1);
         assert!(c.has_offset);
-        assert_eq!(c.step_code, 1);
-        assert_eq!(c.num_steps, 3);
+        assert_eq!(c.num_steps, 5);
         assert!(c.mute_capable);
     }
 
     #[test]
-    fn amp_out_caps_step_field_does_not_bleed_into_num_steps() {
-        // S19 边界：step_code 是 bit1..2，num_steps 是 bit3..6。
-        // step_code=3（保留值）时不得让 num_steps 变成 4。
-        let c = decode_amp_out_caps(3 << 1);
-        assert_eq!(c.step_code, 3);
-        assert_eq!(c.num_steps, 0, "step 位不得渗入 num_steps");
+    fn amp_out_caps_offset_does_not_bleed_into_num_steps() {
+        // S19 边界：OFFSET 是 bit6:0，NUM_STEPS 是 bit13:8。
+        // OFFSET 全 1（0x7f）时不得让 NUM_STEPS 变成非零。
+        let c = decode_amp_out_caps(0x7f);
+        assert_eq!(c.offset, 0x7f, "OFFSET 取满 bit6:0");
+        assert_eq!(c.num_steps, 0, "bit13:8 全零 -> NUM_STEPS = 0，OFFSET 不得渗入");
+        assert!(!c.has_offset, "NUM_STEPS <= 1 时 OFFSET 无意义");
+        // 反向：NUM_STEPS 全 1 不得渗入 OFFSET。
+        let d = decode_amp_out_caps(0x3f << 8);
+        assert_eq!(d.num_steps, 0x3f);
+        assert_eq!(d.offset, 0, "NUM_STEPS 位不得渗入 OFFSET");
     }
 
     #[test]
@@ -1414,9 +1605,9 @@ mod tests {
         // S16 核心判据：QEMU 非 mixer 版返回 QEMU_HDA_AMP_NONE（全零）。
         // 驱动必须据此**跳过** AMP 配置，而不是对未声明的能力下命令。
         assert!(amp_caps_undeclared(&decode_amp_out_caps(0)), "全零 = 能力未声明");
-        // 只要声明了任何一项能力，就不再是"未声明"。
-        assert!(!amp_caps_undeclared(&decode_amp_out_caps(1)), "声明了 offset 即非未声明");
-        assert!(!amp_caps_undeclared(&decode_amp_out_caps(3 << 3)), "声明了步数即非未声明");
+        // 只要声明了实质能力，就不再是"未声明"。
+        assert!(!amp_caps_undeclared(&decode_amp_out_caps(0x7f)), "有 OFFSET 即非未声明");
+        assert!(!amp_caps_undeclared(&decode_amp_out_caps(5 << 8)), "有多档步数即非未声明");
         assert!(!amp_caps_undeclared(&decode_amp_out_caps(1 << 7)), "声明了静音即非未声明");
     }
 
@@ -2077,33 +2268,32 @@ mod tests {
     /// 而回读会显示「增益已设置」，毫无错误迹象。
     #[test]
     fn test_r3_max_gain_derives_from_capability_not_zero() {
-        let caps = AmpOutCaps {
-            has_offset: true,
-            step_code: 0,
-            num_steps: 0x20,
-            mute_capable: true,
-            input_amp_raw: 0,
-        };
+        // 用 QEMU 实测的真实值：AMP_OUT_CAP = 0x80034a4a
+        //   OFFSET    = 0x4a = 74
+        //   NUM_STEPS = (0x4a4a >> 8) & 0x3f = 10
+        let caps = decode_amp_out_caps(0x8003_4a4a);
+        assert_eq!(caps.offset, 0x4a, "OFFSET lives in bit6:0");
+        assert_eq!(caps.num_steps, 10, "NUM_STEPS lives in bit13:8, NOT bit3:6");
         let r = amp_gain_range(&caps);
-        assert_eq!(r.offset, 0x20, "offset equals num_steps when OFFSET is present");
-        assert_eq!(r.num_steps, 0x20);
+        assert_eq!(r.offset, 0x4a);
+        assert_eq!(r.num_steps, 10);
         let g = amp_max_gain_field(&caps).expect("max gain must be derivable");
-        assert_eq!(g, 0x20, "max gain field is NUM_STEPS");
+        // 字段取值 0..NUM_STEPS-1，故最大增益字段 = 10-1 = 9。
+        assert_eq!(g, 9, "max gain field is NUM_STEPS-1");
         assert_ne!(g, 0, "writing 0 would be maximum attenuation, not maximum gain");
+        // 旧解码在本设备上碰巧给出 9 —— 记录防止回退。
+        assert_ne!(caps.num_steps, 9, "the old bit3:6 decode gave 9 by coincidence");
     }
 
     /// R3: 无 OFFEN 时 OFFEN = 0，范围从 0 起算。
     #[test]
     fn test_r3_amp_offset_zero_when_offen_absent() {
-        let caps = AmpOutCaps {
-            has_offset: false,
-            step_code: 1,
-            num_steps: 0x10,
-            mute_capable: true,
-            input_amp_raw: 0,
-        };
-        assert_eq!(amp_gain_range(&caps).offset, 0);
-        assert_eq!(amp_max_gain_field(&caps), Some(0x10));
+        // NUM_STEPS = 1 表示只有一档：此时 OFFSET 无意义，必须为 0。
+        let caps = decode_amp_out_caps(0x0000_0100);
+        assert_eq!(caps.num_steps, 1);
+        assert_eq!(amp_gain_range(&caps).offset, 0, "a single-step amp has no offset");
+        // 单档放大器只有一个取值（字段 0），故最大增益字段就是 0。
+        assert_eq!(amp_max_gain_field(&caps), Some(0));
     }
 
     /// R3: **能力未声明时不得下 AMP 命令**，如实返回 None（S16/S07）。
@@ -2112,14 +2302,10 @@ mod tests {
     /// 是无意义且可能有害的。
     #[test]
     fn test_r3_undeclared_amp_capability_yields_no_command() {
-        let caps = AmpOutCaps {
-            has_offset: false,
-            step_code: 0,
-            num_steps: 0,
-            mute_capable: false,
-            input_amp_raw: 0,
-        };
+        // 全零（QEMU 的 node 4 实测即如此）。
+        let caps = decode_amp_out_caps(0);
         assert!(amp_caps_undeclared(&caps));
+        assert_eq!(caps.num_steps, 0);
         assert_eq!(
             amp_max_gain_field(&caps),
             None,
@@ -2254,6 +2440,143 @@ mod tests {
         let conns = [2u8];
         let route = Route { path: [2, 5, 0, 0, 0, 0, 0, 0], len: 2 };
         assert_eq!(plan_route(&route, &nodes, &conns), Err(RouteError::MalformedTopology));
+    }
+
+
+    // ---------- 批次六 R3：电源/增益/引脚/双声道 动作规划 ----------
+
+    /// 能力齐全的 DAC：上电 + 设最大增益。
+    #[test]
+    fn test_r3_dac_with_capability_powers_up_and_sets_max_gain() {
+        let cap = NodeCapability {
+            widget_type: super::WIDGET_AUDIO_OUTPUT,
+            has_out_amp: true,
+            out_amp: AmpOutCaps { has_offset: false, offset: 0, num_steps: 9, mute_capable: false, input_amp_raw: 0 },
+            pin: PinCaps { out_capable: false, in_capable: false, headphone: false, presence_detect: false, impedance_sense: false, balanced_io: false, hdmi: false, vref_control: false, eapd_capable: false },
+            has_power: true,
+        };
+        let a = plan_dac_actions(&cap);
+        assert_eq!(a[0], Some(R3Step::Do(R3Action::PowerUp)));
+        // NUM_STEPS=9 -> 字段取值 0..8，最大增益字段 = 8（**不是** 0）。
+        assert_eq!(a[1], Some(R3Step::Do(R3Action::SetOutAmpGain { left: 8, right: 8 })));
+    }
+
+    /// R3: 能力未声明的 DAC **不得**下发增益命令（QEMU node 4 即如此）。
+    ///
+    /// 往未声明的能力下命令是无意义且可能有害的；必须跳过并记录原因，
+    /// 而不是照样写一个自以为是默认值（计划禁止直接写 0）。
+    #[test]
+    fn test_r3_dac_without_amp_capability_skips_gain() {
+        let cap = NodeCapability {
+            widget_type: super::WIDGET_AUDIO_OUTPUT,
+            has_out_amp: false,
+            out_amp: AmpOutCaps { has_offset: false, offset: 0, num_steps: 0, mute_capable: false, input_amp_raw: 0 },
+            pin: PinCaps { out_capable: false, in_capable: false, headphone: false, presence_detect: false, impedance_sense: false, balanced_io: false, hdmi: false, vref_control: false, eapd_capable: false },
+            has_power: true,
+        };
+        let a = plan_dac_actions(&cap);
+        assert_eq!(a[0], Some(R3Step::Do(R3Action::PowerUp)), "power still applies");
+        assert_eq!(
+            a[1],
+            Some(R3Step::Skip(SkipReason::CapabilityNotDeclared)),
+            "an undeclared amp must be skipped, never guessed at"
+        );
+    }
+
+    /// R3: 声明 OUT 能力且带 EAPD 的引脚 —— 三项动作齐全。
+    #[test]
+    fn test_r3_output_pin_with_eapd_does_all_three() {
+        let cap = NodeCapability {
+            widget_type: super::WIDGET_PIN_COMPLEX,
+            has_out_amp: false,
+            out_amp: AmpOutCaps { has_offset: false, offset: 0, num_steps: 0, mute_capable: false, input_amp_raw: 0 },
+            pin: PinCaps { out_capable: true, in_capable: false, headphone: true, presence_detect: false, impedance_sense: false, balanced_io: false, hdmi: false, vref_control: false, eapd_capable: true },
+            has_power: true,
+        };
+        let a = plan_pin_actions(&cap);
+        assert_eq!(a[0], Some(R3Step::Do(R3Action::PowerUp)));
+        assert_eq!(a[1], Some(R3Step::Do(R3Action::EnableOutputPin)));
+        assert_eq!(a[2], Some(R3Step::Do(R3Action::EnableEapd)));
+    }
+
+    /// R3: **QEMU 实测拓扑**（node 3：IN_CAP，无 EAPD）必须跳过两项并记原因。
+    ///
+    /// 这是本批次最贴近真实的一条：对输入引脚写 OUT_ENABLE、
+    /// 对未声明 EAPD 的引脚写 EAPD，都是往不存在的能力下命令。
+    #[test]
+    fn test_r3_qemu_like_input_pin_skips_output_and_eapd() {
+        let cap = NodeCapability {
+            widget_type: super::WIDGET_PIN_COMPLEX,
+            has_out_amp: false,
+            out_amp: AmpOutCaps { has_offset: false, offset: 0, num_steps: 0, mute_capable: false, input_amp_raw: 0 },
+            // 实测值：PIN_CAP=0x10 -> 只有 IN_CAP。
+            pin: PinCaps { out_capable: false, in_capable: true, headphone: false, presence_detect: false, impedance_sense: false, balanced_io: false, hdmi: false, vref_control: false, eapd_capable: false },
+            has_power: true,
+        };
+        let a = plan_pin_actions(&cap);
+        assert_eq!(a[0], Some(R3Step::Do(R3Action::PowerUp)), "power is always valid");
+        assert_eq!(
+            a[1],
+            Some(R3Step::Skip(SkipReason::CapabilityNotApplicable)),
+            "an input-only pin must not be told to enable output"
+        );
+        assert_eq!(
+            a[2],
+            Some(R3Step::Skip(SkipReason::CapabilityNotDeclared)),
+            "EAPD was not declared, so it must not be written"
+        );
+    }
+
+    /// R3: 非 Pin 类型不得被当作引脚处理。
+    #[test]
+    fn test_r3_non_pin_type_is_not_applicable() {
+        let cap = NodeCapability {
+            widget_type: super::WIDGET_AUDIO_MIXER,
+            has_out_amp: true,
+            out_amp: AmpOutCaps { has_offset: false, offset: 0, num_steps: 9, mute_capable: false, input_amp_raw: 0 },
+            pin: PinCaps { out_capable: true, in_capable: false, headphone: false, presence_detect: false, impedance_sense: false, balanced_io: false, hdmi: false, vref_control: false, eapd_capable: true },
+            has_power: true,
+        };
+        let a = plan_pin_actions(&cap);
+        assert_eq!(a[1], Some(R3Step::Skip(SkipReason::NotApplicableToType)));
+        assert_eq!(a[2], Some(R3Step::Skip(SkipReason::NotApplicableToType)));
+    }
+
+    /// R3: 上电读回必须看**实际位**。
+    ///
+    /// 延迟上电时设定位已是 D0 而实际仍是 D3 —— 此时报成功就是撒谎。
+    #[test]
+    fn test_r3_power_up_confirmation_reads_actual_state() {
+        assert!(power_up_confirmed(0b0000_0000), "actual D0 -> confirmed");
+        assert!(
+            !power_up_confirmed(0b0000_0011),
+            "set field says D0 but actual is D3: must NOT report success"
+        );
+        assert!(!power_up_confirmed(0b0000_0001));
+    }
+
+    /// R3: 增益读回必须同时确认**增益正确**与**未静音**。
+    ///
+    /// 只查增益会让「增益对了但静音位为 1」通过 —— 那是最隐蔽的无声故障。
+    #[test]
+    fn test_r3_amp_confirmation_requires_unmuted() {
+        assert!(amp_setting_confirmed(0x0000_0009, 9));
+        assert!(
+            !amp_setting_confirmed(0x0000_0089, 9),
+            "correct gain but muted must NOT be reported as confirmed"
+        );
+        assert!(!amp_setting_confirmed(0x0000_0008, 9), "wrong gain");
+    }
+
+    /// R3: 增益读回对超出 7 位字段的期望值做掩码后比较（S19 边界）。
+    #[test]
+    fn test_r3_amp_confirmation_masks_expected_gain() {
+        // 期望 0x89 -> 掩码后 0x09，设备回 0x09 且未静音 -> 应确认。
+        assert!(amp_setting_confirmed(0x0000_0009, 0x89));
+        assert!(
+            !amp_setting_confirmed(0x0000_0009, 0x88),
+            "0x88 masks to 0x08, which does not match 0x09"
+        );
     }
 
 }

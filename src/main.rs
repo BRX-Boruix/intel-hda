@@ -23,6 +23,8 @@ extern crate alloc;
 // 批次六 R2：路由求解的设备侧（读拓扑 + 下发连接选择）。
 // 独立成模块而非塞进本文件：见 codec_route.rs 文件头说明。
 mod codec_route;
+// 批次六 R3：引脚/电源/增益的设备侧执行。
+mod codec_amp;
 
 use libsys::*;
 
@@ -956,11 +958,41 @@ fn report_amp_caps(mmio: &HdaMmio, cad: u32, nid: u32) {
         ));
         return;
     }
-    let step_db = amp_step_to_db(amp.step_code);
+    // 不再打印 step_code：AMP_OUT_CAP 规范里没有这个字段（批次六实测修正）。
+    // 增益字段的换算由 OFFSET 与 NUM_STEPS 共同决定，无需单独的步长编码。
     logf(format_args!(
-        "[intel-hda] R1 amp {nid} AMP_OUT_CAP=0x{raw:08x} offset={} step={:?}dB steps={} mute={}\n",
-        amp.has_offset, step_db, amp.num_steps, amp.mute_capable
+        "[intel-hda] R1 amp {nid} AMP_OUT_CAP=0x{raw:08x} offset={} (value={}) steps={} mute={}\n",
+        amp.has_offset, amp.offset, amp.num_steps, amp.mute_capable
     ));
+    // 原始字段逐段打印：**不靠推理决定位域**，靠设备实测。
+    // 增益字段是 7 位，故把 CAP 的每个候选字段都摊开，供交叉核对。
+    logf(format_args!(
+        "[intel-hda] R1 amp {nid} CAP fields: b0..6=0x{:02x} b7={} b8..11=0x{:x} b12..14=0x{:x} b15={}\n",
+        raw & 0x7f,
+        (raw >> 7) & 1,
+        (raw >> 8) & 0xf,
+        (raw >> 12) & 0x7,
+        (raw >> 15) & 1
+    ));
+    // 读回当前增益/静音：这是设备**此刻**的实际状态，用于校准增益字段语义。
+    // 分左/右声道与 index 0/1 各读一次，看设备如何响应不同 index。
+    for idx in 0..2u32 {
+        for right in [false, true] {
+            let q = intel_hda::amp_payload(false, right, idx, false, 0);
+            match codec_verb_ic(mmio, cad, nid, AC_VERB_GET_AMP_GAIN_MUTE, q) {
+                Ok(v) => logf(format_args!(
+                    "[intel-hda] R1 amp {nid} GET idx={idx} ch={} -> 0x{v:08x} gain=0x{:02x} mute={}\n",
+                    if right { "R" } else { "L" },
+                    intel_hda::amp_get_gain_field(v),
+                    intel_hda::amp_get_mute(v)
+                )),
+                Err(_) => logf(format_args!(
+                    "[intel-hda] R1 amp {nid} GET idx={idx} ch={} -> ERR\n",
+                    if right { "R" } else { "L" }
+                )),
+            }
+        }
+    }
 }
 
 
@@ -1311,6 +1343,54 @@ fn run() -> Result<(), Error> {
             if codec_route::topology_is_complete(&topo) {
                 r2_topology_complete = true;
             }
+
+            // ===== 批次六 R3：上电 / 解静音 / 引脚 / EAPD =====
+            //
+            // **位置很关键**：R3 必须在**绑定流之前**。计划的顺序是
+            // 「上电 -> 解静音 -> 接好路由 -> 最后才绑定流并 RUN」。
+            // 先起流再配置 codec，会让 DMA 在 codec 尚未就绪时推进，
+            // 表现是「寄存器全对但没声音」。
+            //
+            // 每个 SET 都有对应的 GET 读回；能力未声明的项**跳过并记录原因**。
+            let (mut r3_ok, mut r3_skipped, mut r3_bad) = (0usize, 0usize, 0usize);
+            for nd in topo.nodes.iter() {
+                let is_dac = nd.widget_type == WIDGET_AUDIO_OUTPUT;
+                let is_pin = nd.widget_type == WIDGET_PIN_COMPLEX;
+                if !is_dac && !is_pin {
+                    continue;
+                }
+                // 读该节点的输出放大器能力与引脚能力（已在 R1 打印过，此处取结构化值）。
+                let amp_raw = codec_verb_ic(&mmio, cad, nd.nid as u32, AC_VERB_PARAMETERS, AC_PAR_AMP_OUT_CAP)
+                    .unwrap_or(0);
+                let out_amp = intel_hda::decode_amp_out_caps(amp_raw);
+                let pin_raw = if is_pin {
+                    codec_verb_ic(&mmio, cad, nd.nid as u32, AC_VERB_PARAMETERS, AC_PAR_PIN_CAP)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let cap = intel_hda::NodeCapability {
+                    widget_type: nd.widget_type,
+                    has_out_amp: !intel_hda::amp_caps_undeclared(&out_amp),
+                    out_amp,
+                    pin: intel_hda::decode_pin_caps(pin_raw),
+                    // 规范：DAC 与 Pin 均有电源状态控制。
+                    has_power: true,
+                };
+                if is_dac {
+                    let steps = intel_hda::plan_dac_actions(&cap);
+                    let (a, b, c) = codec_amp::run_steps(&mmio, cad, nd.nid as u32, &steps, "DAC");
+                    r3_ok += a; r3_skipped += b; r3_bad += c;
+                } else {
+                    let steps = intel_hda::plan_pin_actions(&cap);
+                    let (a, b, c) = codec_amp::run_steps(&mmio, cad, nd.nid as u32, &steps, "PIN");
+                    r3_ok += a; r3_skipped += b; r3_bad += c;
+                }
+            }
+            logf(format_args!(
+                "[intel-hda] R3 summary: {r3_ok} confirmed (SET+GET read-back), {r3_skipped} skipped (capability gate), {r3_bad} failed/not-confirmed"
+            ));
+
             // 计划要求：退化必须**在日志中明示**，不得静默降级。
             // 这里把「实际走了哪条路」一次性说清楚，避免读者从一堆 WARN 里猜。
             if r2_route.is_some() && r2_topology_complete {
