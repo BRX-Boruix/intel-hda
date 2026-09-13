@@ -122,8 +122,30 @@ impl HdaMmio {
     pub fn write8(&self, off: u64, v: u8) { unsafe { core::ptr::write_volatile(self.addr(off) as *mut u8, v) } }
 }
 
+/// 详细诊断输出开关（bring-up 期默认开启，`--quiet` 关闭）。
+///
+/// 本驱动的价值在于**硬件 bring-up 的逐步取证**（CORB/RIRB 轮询、codec 枚举、
+/// 放大器路由），故这些痕迹默认保留；但它在 init 的启动链里自动拉起，
+/// 150 行输出会淹没 shell 提示符。带上 `--quiet`（或 init 传参）即可只留
+/// 关键结论行。
+static mut QUIET: bool = false;
+
+/// 无条件输出（错误/结论行必须可见，不受 `--quiet` 影响）。
 fn logln(msg: &[u8]) { let _ = write(STDOUT, msg); let _ = write(STDOUT, b"\n"); }
-fn logf(args: core::fmt::Arguments) { let s = alloc::format!("{}", args); logln(s.as_bytes()); }
+
+/// 详细诊断输出：**默认整体受 `QUIET` 门控**。
+///
+/// 本驱动的价值在于硬件 bring-up 的逐步取证（CORB/RIRB 轮询、codec 枚举、
+/// 放大器路由），故痕迹默认保留；但它在 init 启动链里被自动拉起，百余行
+/// 输出会淹没 shell 提示符。init 以 `--quiet` 拉起时只留结论行。
+fn logf(args: core::fmt::Arguments) {
+    // SAFETY: 单线程用户态驱动；QUIET 仅在启动解析参数时写一次。
+    if unsafe { QUIET } {
+        return;
+    }
+    let s = alloc::format!("{}", args);
+    logln(s.as_bytes());
+}
 
 /// 控制器复位（ICH6/QEMU 握手）：先置 GCTL.CRST=1（assert），稍候再清 0
 /// （deassert）。QEMU intel-hda 在 CRST 被清 0 时做 device_cold_reset（intel-hda.c
@@ -1448,8 +1470,49 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 
+/// 从 argv 解析 `--quiet`：抑制逐步取证（见 [`logf`] 说明）。
+///
+/// 逐字节比较，不依赖 libc/std；argv 由内核 exec 路径经栈传递（首个参数为程序名）。
+fn parse_quiet(argc: isize, argv: *const *const u8) -> bool {
+    const FLAG: &[u8] = b"--quiet";
+    if argv.is_null() {
+        return false;
+    }
+    let n = if argc < 0 { 0 } else { argc as usize };
+    for i in 0..n {
+        // SAFETY: 内核按 argv[0..argc] 传入以 NUL 结尾的 C 字符串数组，
+        // 索引 i < argc 恒在界内；逐字节读到 NUL 即止。
+        let sp = unsafe { *argv.add(i) };
+        if sp.is_null() {
+            continue;
+        }
+        let mut j = 0usize;
+        let mut same = true;
+        loop {
+            // SAFETY: 同上，C 字符串以 NUL 结尾。
+            let b = unsafe { *sp.add(j) };
+            if b == 0 {
+                break;
+            }
+            if j >= FLAG.len() || b != FLAG[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same && j == FLAG.len() {
+            return true;
+        }
+    }
+    false
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
+pub extern "C" fn user_main(argc: isize, argv: *const *const u8) -> i32 {
+    // 详细取证默认开启；init 以 `--quiet` 拉起本驱动以避免淹没 shell。
+    // SAFETY: 单线程用户态驱动，此处是 QUIET 的唯一写入点（run() 之后只读）。
+    unsafe {
+        QUIET = parse_quiet(argc, argv);
+    }
     let _rc = match run() {
         Ok(()) => { logln(b"[intel-hda] done OK"); 0 }
         Err(e) => { logf(format_args!("[intel-hda] failed: {e:?}\n")); 1 }
