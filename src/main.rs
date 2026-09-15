@@ -768,6 +768,77 @@ fn verify_chunk_matches_ring(dst_va: u64, want: usize) -> bool {
 }
 
 fn fill_chunk_from_ring(dst_va: u64, want: usize) -> usize {
+    fill_chunk_from_ring_with(dst_va, want, true)
+}
+
+/// ring 当前是否**确有**可消费数据（读 `status` 的 `used` 字段，S15 单一事实源）。
+///
+/// 只用于**起流前预填**的"要不要现在打扰内核"判定：无数据时提前返回，
+/// 避免进入 `fetch` 的阻塞分支而睡在起流之前。
+///
+/// **失败即报 false**（宁可当作无数据补静音先起流）：`status` 读不到说明
+/// 音频节点这一层出了问题，此时**不该**在预填阶段阻塞——起流后 `stream_loop`
+/// 会以 BCIS 为节拍继续尝试，真实故障会由那里的欠载计数与日志如实暴露。
+/// 绝不在读不到状态时假装"有数据"然后把 0 字节当数据交付。
+fn ring_has_data() -> bool {
+    const STATUS_PATH: &str = "/devices/audio/dsp/status";
+    // **不用 `read_to_end`**：它内部 `Vec::new` + 逐块 extend，依赖调用方堆
+    // 已就绪；驱动在 bring-up 早期调用本函数时，堆未必可用（且无谓地分配）。
+    // 这里用固定栈缓冲，与 `libsys::read_dir` 同手法（S31 最小足迹）。
+    let Ok(fd) = libsys::open(STATUS_PATH, libsys::OpenFlags::READ_ONLY, libsys::Permissions::readonly()) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let n = match libsys::read(fd, &mut buf) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = libsys::close(fd);
+            return false;
+        }
+    };
+    let _ = libsys::close(fd);
+    let v = &buf[..n];
+    // 朴素子串匹配：找 \"used\":N，N != 0 即认为有数据。
+    // 与 init 判 `\"attached\":true` 同一手法（不引入 JSON 解析依赖）。
+    let needle = b"\"used\":";
+    let mut i = 0usize;
+    while i + needle.len() < v.len() {
+        if &v[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            let mut any = false;
+            let mut nz = false;
+            while j < v.len() && v[j].is_ascii_digit() {
+                any = true;
+                if v[j] != b'0' {
+                    nz = true;
+                }
+                j += 1;
+            }
+            return any && nz;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// [`fill_chunk_from_ring`] 的实现体，`may_block` 决定 fetch 是否允许阻塞等待。
+///
+/// **为何需要这个开关**（本轮定位到的启动期缺陷）：驱动在 `attach()` 之后、
+/// 起流之前就要预填两块。此刻生产者（如 `audiofile`）**还没写出任何数据**，
+/// 阻塞式 fetch 会让驱动**睡在起流之前**——实测日志的顺序正是如此：
+/// ```text
+/// [audio] pid=4 fetch blocking on empty ring
+/// [audio] pid=4 switched out (asleep)
+/// [dma] alloc pid=4 ...        <- 之后才开始分配 DMA 缓冲
+/// ```
+/// 于是驱动要等生产者首次写入才被唤醒，起流被推迟到生产者之后；其间 ring 被
+/// 灌满并持续背压，播放从**第一个块**起就落在欠载边缘——这是"还是有点卡"的
+/// 直接来源（`reserved` 修复解决的是"重复"，本条解决的是"卡"）。
+///
+/// 起流前的预填**不该等**：拿不到数据就补静音先把 DMA 跑起来，让硬件开始
+/// 消费，再看下一轮 BCIS 时数据是否已经就位。等待只应发生在**起流之后**
+/// （那时硬件正在播，等一下是合理的）。
+fn fill_chunk_from_ring_with(dst_va: u64, want: usize, may_block: bool) -> usize {
     let dst = dst_va as *mut u8;
     // **必须只调一次 fetch**（S26 实现期自查发现的关键错误）。
     //
@@ -783,6 +854,18 @@ fn fill_chunk_from_ring(dst_va: u64, want: usize) -> usize {
     // 正确做法：一次 fetch 取走"当前可用的至多 want 字节"，返回**真实**取到的
     // 数量；剩余部分补静音。调用方按真实数量记账并在播完后 commit。
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, want) };
+    // **起流前预填不阻塞**（`may_block == false`）：若 ring 当前无数据，直接
+    // 按"取到 0 字节"处理并补静音，**不进入 `fetch` 的阻塞分支**。理由见本
+    // 函数上方对 `may_block` 的说明：此刻生产者可能还没写出任何字节，阻塞
+    // 会让驱动睡在起流之前，把"谁先动"的先后关系彻底搞反。
+    //
+    // 非阻塞判定读 `/devices/audio/dsp/status` 的 `used` 字段（A1 已如实披露
+    // 的单一事实源，S15）——而不是自己臆测一个 "try_fetch"：内核提供的
+    // fetch 语义就是"无数据即阻塞"，此处只是在**确有数据**时才调用它。
+    if !may_block && !ring_has_data() {
+        unsafe { core::ptr::write_bytes(dst, 0, want) };
+        return 0;
+    }
     let got = match libsys::audio::fetch(slice) {
         Ok(n) => n,
         // EAGAIN = 暂时无数据（或超时）。如实返回 0，由调用方按欠载处理。
@@ -1104,7 +1187,13 @@ fn start_streaming_playback(
     }
     unsafe { core::arch::x86_64::_mm_sfence() };
 
-    // 4. 预填两块**再起流**，避免起流瞬间就欠载。
+    // 4. **非阻塞**预填两块（有数据就用，没有就静音），随后起流。
+    //
+    // 注意顺序修正（本轮）：预填**不再阻塞等待**数据。初版在 `attach()` 之后
+    // 就用阻塞式 fetch 填块，而生产者（`audiofile`）此刻通常还没写过一个字节，
+    // 于是驱动睡在起流之前，"谁先动"被彻底搞反——起流被推迟到生产者之后，
+    // ring 在等待期间被灌满并持续背压，播放从第一个块起就落在欠载边缘。
+    // 现在预填只做"有就填、没有就静音"，起流不依赖生产者已就位。
     let mut st = StreamState {
         db: intel_hda::DoubleBuffer::new(STREAM_CHUNK_BYTES),
         buf_va,
@@ -1137,7 +1226,11 @@ fn start_streaming_playback(
     // 出声，故只能按"取走即提交"处理，否则第二块根本取不到新数据。
     let mut prefill_short = 0;
     for i in 0..intel_hda::BDL_ENTRIES {
-        let w = fill_chunk_from_ring(buf_va[i], STREAM_CHUNK_BYTES);
+        // **非阻塞预填**（`may_block = false`）：此刻生产者可能尚未写出任何
+        // 字节，阻塞会让驱动睡在起流之前（实测日志 `fetch blocking` ->
+        // `switched out (asleep)` -> 之后才 `[dma] alloc`）。取不到就补静音，
+        // 先把 DMA 跑起来——起流后 `stream_loop` 会以 BCIS 为节拍继续取数。
+        let w = fill_chunk_from_ring_with(buf_va[i], STREAM_CHUNK_BYTES, false);
         st.chunk_filled[i] = w;
         st.fetched_total += w as u64;
         if w < STREAM_CHUNK_BYTES {
