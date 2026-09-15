@@ -905,10 +905,16 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
             let playing = st.db.playing();
             let va = st.buf_va[playing];
             let filled = st.chunk_filled[playing];
-            if filled >= 4 {
+            if filled >= 4 && !unsafe { QUIET } {
                 // 只取前 8 个 s16 样本（4 帧立体声），足以读出当前幅度；
                 // 采样多了会刷屏，而 M4 关心的是**幅度随时间的变化**，
                 // 不是每一帧的内容。
+                //
+                // 受 QUIET 门控（修复）：原实现漏了这层——`--quiet` 只静音了
+                // logf 的逐步取证，这个周期性 dump 仍照打。48kHz 下每 ~2.7s 一条
+                // `| s16 x8`，插进 shell 提示符与其它进程输出的中间（串口行锁只保
+                // 单次写原子，不保整行），实测把启动横幅切成碎片。诊断价值只在
+                // bring-up 期，静音与 --quiet 语义保持一致。
                 dump_dma_samples(&alloc::format!("M4 rot{}", st.rotations), va, 8);
             }
         }
