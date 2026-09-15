@@ -767,9 +767,6 @@ fn verify_chunk_matches_ring(dst_va: u64, want: usize) -> bool {
     true
 }
 
-fn fill_chunk_from_ring(dst_va: u64, want: usize) -> usize {
-    fill_chunk_from_ring_with(dst_va, want, true)
-}
 
 /// ring 当前是否**确有**可消费数据（读 `status` 的 `used` 字段，S15 单一事实源）。
 ///
@@ -821,24 +818,43 @@ fn ring_has_data() -> bool {
     false
 }
 
-/// [`fill_chunk_from_ring`] 的实现体，`may_block` 决定 fetch 是否允许阻塞等待。
+/// 从 ring 取至多 `want` 字节填入 DMA 缓冲，不足部分补静音；返回**真实**取到的字节数。
 ///
-/// **为何需要这个开关**（本轮定位到的启动期缺陷）：驱动在 `attach()` 之后、
-/// 起流之前就要预填两块。此刻生产者（如 `audiofile`）**还没写出任何数据**，
-/// 阻塞式 fetch 会让驱动**睡在起流之前**——实测日志的顺序正是如此：
+/// **本函数永不阻塞**，两个调用点（起流前预填、运行期 `stream_loop`）都是如此。
+/// 这是本轮根治的结论，理由分两条、指向同一个判断：
+///
+/// ## 一、起流前的预填不能等（启动期缺陷）
+///
+/// 驱动在 `attach()` 之后、起流之前就要预填两块，而此刻生产者（如 `audiofile`）
+/// **还没写出任何数据**。阻塞式 fetch 会让驱动**睡在起流之前**——实测日志顺序：
 /// ```text
 /// [audio] pid=4 fetch blocking on empty ring
 /// [audio] pid=4 switched out (asleep)
-/// [dma] alloc pid=4 ...        <- 之后才开始分配 DMA 缓冲
+/// [dma] alloc pid=4 ...        <- 之后才开始起流
 /// ```
-/// 于是驱动要等生产者首次写入才被唤醒，起流被推迟到生产者之后；其间 ring 被
-/// 灌满并持续背压，播放从**第一个块**起就落在欠载边缘——这是"还是有点卡"的
-/// 直接来源（`reserved` 修复解决的是"重复"，本条解决的是"卡"）。
+/// 起流因此被推迟到生产者之后，其间 ring 被灌满并持续背压，播放从第一个块起
+/// 就落在欠载边缘。
 ///
-/// 起流前的预填**不该等**：拿不到数据就补静音先把 DMA 跑起来，让硬件开始
-/// 消费，再看下一轮 BCIS 时数据是否已经就位。等待只应发生在**起流之后**
-/// （那时硬件正在播，等一下是合理的）。
-fn fill_chunk_from_ring_with(dst_va: u64, want: usize, may_block: bool) -> usize {
+/// ## 二、运行期的 `stream_loop` 同样不能等（本轮根治）
+///
+/// 初版只修了预填，`stream_loop` 仍用阻塞式 fetch，于是**开机后无人播放时**
+/// 每 500ms 稳定打印上面那两行、**永不停止**。当时把它当成"日志太吵"，
+/// 但它是**语义错误**：
+///
+/// `stream_loop` 的职责是"让 DMA 不断粮"，它是**时钟源**，不是"等数据"的
+/// 消费者。拿不到数据时的正确行为是**立刻补静音续播**；阻塞会让 BDL 的填充
+/// 整整推迟一个超时周期（500ms ≈ 6 个硬件周期），硬件在这段时间播的是
+/// **上一轮的陈旧缓冲**——"卡顿/电流声"与"日志刷屏"是同一根因的两种表现。
+///
+/// 那"我确实在放音、只是暂时没跟上"要不要等？在 `stream_loop` 里**判不出**：
+/// 它从**开机起就在跑**（bring-up 即起流，这是对的——DMA 必须始终有 BDL 可
+/// 消费），此刻根本没有任何生产者，没有任何信号能区分"无人播放"与"播放中
+/// 短暂欠载"。既然判不出，就不该赌——宁可补静音并**如实计欠载**，也不让
+/// 供粮停摆。若将来确有"该等"的判据，应当是显式传入开关，而不是回到默认阻塞。
+///
+/// 修好这条后，内核侧那两行日志自然不再刷屏，且**不牺牲可观测性**：
+/// 它们仍会在"确有生产者却真的拿不到数据"时如实出现。
+fn fill_chunk_from_ring(dst_va: u64, want: usize) -> usize {
     let dst = dst_va as *mut u8;
     // **必须只调一次 fetch**（S26 实现期自查发现的关键错误）。
     //
@@ -854,15 +870,13 @@ fn fill_chunk_from_ring_with(dst_va: u64, want: usize, may_block: bool) -> usize
     // 正确做法：一次 fetch 取走"当前可用的至多 want 字节"，返回**真实**取到的
     // 数量；剩余部分补静音。调用方按真实数量记账并在播完后 commit。
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, want) };
-    // **起流前预填不阻塞**（`may_block == false`）：若 ring 当前无数据，直接
-    // 按"取到 0 字节"处理并补静音，**不进入 `fetch` 的阻塞分支**。理由见本
-    // 函数上方对 `may_block` 的说明：此刻生产者可能还没写出任何字节，阻塞
-    // 会让驱动睡在起流之前，把"谁先动"的先后关系彻底搞反。
+    // **无数据就不进 `fetch` 的阻塞分支**：直接按"取到 0 字节"处理并补静音。
+    // 理由见本函数上方的两条论证（起流前不能等、运行期也不能等）。
     //
-    // 非阻塞判定读 `/devices/audio/dsp/status` 的 `used` 字段（A1 已如实披露
-    // 的单一事实源，S15）——而不是自己臆测一个 "try_fetch"：内核提供的
-    // fetch 语义就是"无数据即阻塞"，此处只是在**确有数据**时才调用它。
-    if !may_block && !ring_has_data() {
+    // 判定读 `/devices/audio/dsp/status` 的 `used` 字段（A1 已如实披露的
+    // 单一事实源，S15）——而不是自己臆测一个 "try_fetch"：内核提供的 fetch
+    // 语义就是"无数据即阻塞"，此处只是在**确有数据**时才调用它。
+    if !ring_has_data() {
         unsafe { core::ptr::write_bytes(dst, 0, want) };
         return 0;
     }
@@ -1230,7 +1244,7 @@ fn start_streaming_playback(
         // 字节，阻塞会让驱动睡在起流之前（实测日志 `fetch blocking` ->
         // `switched out (asleep)` -> 之后才 `[dma] alloc`）。取不到就补静音，
         // 先把 DMA 跑起来——起流后 `stream_loop` 会以 BCIS 为节拍继续取数。
-        let w = fill_chunk_from_ring_with(buf_va[i], STREAM_CHUNK_BYTES, false);
+        let w = fill_chunk_from_ring(buf_va[i], STREAM_CHUNK_BYTES);
         st.chunk_filled[i] = w;
         st.fetched_total += w as u64;
         if w < STREAM_CHUNK_BYTES {
