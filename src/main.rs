@@ -929,25 +929,48 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                 // 提交的是 `chunk_filled[completed]`（该块**真实**从 ring 取到的
                 // 字节数），**不是**块容量——补静音的部分并未取自 ring，提交它
                 // 会超过"已取未提交"水位，内核会正确拒绝（S19）。
+                //
+                // **commit 失败必须阻断本轮的 FETCH**（step 2 依赖它）。
+                // 仅"打日志然后照常 fetch"是不够的：commit 被拒意味着读指针
+                // **没有推进**，而 fetch 是 peek —— 再取一次只会拿到与上一轮
+                // 完全相同的字节，硬件于是重复播放同一段。初版正是这样把一次
+                // 记账错位放大成持续重复+周期性爆音的。
                 let real = st.chunk_filled[completed];
+                let mut commit_ok = true;
                 if real > 0 {
                     match libsys::audio::commit(real) {
                         Ok(()) => {
                             st.committed_total += real as u64;
                             st.chunk_filled[completed] = 0;
                         }
-                        // 如实记录，不掩盖、不伪造计数。
-                        Err(e) => logf(format_args!(
-                            "[intel-hda] stream: commit({real}) for chunk {completed} refused: {e:?}\n"
-                        )),
+                        // 如实记录，不掩盖、不伪造计数；并置位以阻断本轮 FETCH。
+                        Err(e) => {
+                            commit_ok = false;
+                            logf(format_args!(
+                                "[intel-hda] stream: commit({real}) for chunk {completed} refused: {e:?}; skipping fetch this round (read pointer stalled)\n"
+                            ));
+                        }
                     }
                 }
                 // 2. FETCH 填入**接下来要播**的那一块，并记录真实取走量。
-                let w = fill_chunk_from_ring(st.buf_va[to_fill], STREAM_CHUNK_BYTES);
-                st.chunk_filled[to_fill] = w;
-                st.fetched_total += w as u64;
-                if w < STREAM_CHUNK_BYTES {
-                    // 欠载：真实数据没跟上（余下已补静音）。如实计数。
+                //
+                // **commit 被拒时不得继续填充**（见上方 commit 分支的说明）：
+                // 读指针没推进，此时 fetch 只会把**同一段数据**再取一遍，
+                // 填进待播块 —— 硬件于是重复播放同一段，且每轮都重复。
+                // 这与"预填两块未 commit"是同一个根因（peek 不推进读指针）
+                // 的两种触发路径。既然已经知道水位错位，就如实停流，
+                // 而不是让错误以"听起来只是有点卡"的形式无限延续。
+                if commit_ok {
+                    let w = fill_chunk_from_ring(st.buf_va[to_fill], STREAM_CHUNK_BYTES);
+                    st.chunk_filled[to_fill] = w;
+                    st.fetched_total += w as u64;
+                    if w < STREAM_CHUNK_BYTES {
+                        // 欠载：真实数据没跟上（余下已补静音）。如实计数。
+                        st.db.note_underrun();
+                    }
+                } else {
+                    // 读指针停滞：本块保持原样（会被硬件重播一次），但不引入
+                    // 新的错位。如实计数欠载，让 status 能反映真实状态。
                     st.db.note_underrun();
                 }
             }
@@ -1092,6 +1115,26 @@ fn start_streaming_playback(
         first_lpib: 0,
         lpib_advanced: false,
     };
+    // **预填必须逐块 commit**（与运行期同序：fetch -> commit -> fetch）。
+    //
+    // 【已修缺陷】初版这里只是连续调两次 `fill_chunk_from_ring`，没有 commit。
+    // 但 `AUDIO_FETCH` 是 **peek 语义：拷出数据但不推进读指针**（推进只由
+    // `AUDIO_COMMIT` 完成，见 vfs/audio.rs `AudioRing::peek`/commit 的两阶段
+    // 约定）。于是第二次 fetch 读到的**还是 ring 开头的同一段 16 KiB**——
+    // 块 0 与块 1 内容逐字节相同，硬件把同一段声音**连播两遍**。
+    //
+    // 后果不止"开头重复"：`chunk_filled[]` 与 ring 水位就此**永久错位**
+    // （同一段被记了两次"已取走"），后续每次 `commit(real)` 都超过真实
+    // 的"已取未提交"量而被内核**正确拒绝**（InvalidParam），`read_pos` 再也
+    // 不推进，运行期每轮 fetch 取回同一段 —— 表现为持续的重复与周期性爆音。
+    //
+    // 修法：每填一块就把它**立刻 commit**（此刻硬件尚未起流，这一块的数据
+    // 确实已被"取走并即将喂给硬件"，提交是诚实的）。这样第二块的 fetch 才能
+    // 读到 ring 中接下来的 16 KiB，两块内容互不相同、且记账与实际一致。
+    //
+    // 注意：这与运行期 "播完才 commit" 的时序**不冲突**——运行期是先 commit
+    // 已播完的块、再 fetch 待播的块；预填期没有"已播完"的块，两块都还没
+    // 出声，故只能按"取走即提交"处理，否则第二块根本取不到新数据。
     let mut prefill_short = 0;
     for i in 0..intel_hda::BDL_ENTRIES {
         let w = fill_chunk_from_ring(buf_va[i], STREAM_CHUNK_BYTES);
@@ -1099,6 +1142,16 @@ fn start_streaming_playback(
         st.fetched_total += w as u64;
         if w < STREAM_CHUNK_BYTES {
             prefill_short += 1;
+        }
+        // 取走多少就提交多少（补静音的部分未取自 ring，不计入——否则会
+        // 超过"已取未提交"水位，内核会如实拒绝）。
+        if w > 0 {
+            match libsys::audio::commit(w) {
+                Ok(()) => st.committed_total += w as u64,
+                Err(e) => logf(format_args!(
+                    "[intel-hda] A3: prefill commit({w}) for chunk {i} refused: {e:?}\n"
+                )),
+            }
         }
     }
     // **数据通路自证**：DMA 缓冲内容必须与 ring 中内容逐字节一致。
