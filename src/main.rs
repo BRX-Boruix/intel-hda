@@ -36,6 +36,9 @@ pub const REG_WAKEEN: u64 = 0x0c;
 pub const REG_STATESTS: u64 = 0x0e;
 pub const REG_GSTS: u64 = 0x10;
 pub const REG_INTCTL: u64 = 0x20;
+/// 【本仓修订】CIE（Controller Interrupt Enable，bit 31）：控制器级中断总闸。
+/// 不置位则任何流的 BCIS 都不会推上 IRQ 线（与各流 SDCTL.IOCE 两级串联）。
+pub const INTCTL_CIE: u32 = 1 << 31;
 pub const REG_INTSTS: u64 = 0x24;
 // 立即命令（IC/IR/IRS）。
 pub const REG_IC: u64 = 0x60;   // Immediate Command Write
@@ -400,6 +403,11 @@ fn widget_type_name(t: u32) -> &'static str {
 pub const SD_REG_CTL: u64 = 0x00;
 pub const SD_CTL_STREAM_RESET: u32 = 1 << 0;
 pub const SD_CTL_DMA_START: u32 = 1 << 1;
+/// 【本仓修订】IOCE（Interrupt On Completion Enable，SDCTL bit 2）：BCIS 交付
+/// 给 host 的唯一开关（HDA 规范 §3.3.9）。旧版缺此位——DMA 在跑、LPIB 在动，
+/// 但每个 BDL 条目播完都不产生中断，stream_loop 永远等不到完成通知，ring 永不
+/// commit → 写者 EAGAIN stall（所有者实测"audio device stalled"的根因）。
+pub const SD_CTL_IOCE: u32 = 1 << 2;
 pub const SD_CTL_TAG_SHIFT: u32 = 20;
 pub const SD_CTL_TAG_MASK: u32 = 0xf << 20;
 // 流状态字节（SD_STS，字节寄存器，偏移 +3）。规范 §3.3.3：
@@ -420,11 +428,10 @@ pub const SD_STS_BCIS: u32 = 1 << 2;
 pub const SD_STS_FIFOE: u32 = 1 << 3;
 /// 描述符错误（BDL 条目非法）。起流后若置位，说明描述符编程有误。
 pub const SD_STS_DESE: u32 = 1 << 4;
-// 流中断控制（字节寄存器，偏移 +2）：
-//   bit0 : 中断使能（IE）—— **必须置位**，否则 BCIS 不会产生设备中断。
-pub const SD_REG_ICS: u64 = 0x02;
-/// 流中断使能。不置位则 BCIS 永不触发设备中断——A3 会"等不到中断"。
-pub const SD_ICS_IE: u32 = 1 << 0;
+// 【本仓修订·勘误】旧版此处的 "SD_REG_ICS(偏移+2) / SD_ICS_IE(bit0) 中断使能"
+// 是**不存在的寄存器语义**：偏移 +2 落在 SDCTL 的 bits 16-23（保留区），向它
+// 写 "IE" 对中断交付毫无作用。BCIS 的使能位是 **SDCTL.IOCE（bit 2）**，已随
+// 起流写入。此错误正是"DMA 在跑但永远等不到 BCIS"stall 的根因。
 // 流位置缓冲（SD_LPIB，偏移 +4）：控制器写入的当前 DMA 字节位置。
 // 规范建议优先读 DPIB（下方 DPLBASE 指向的控制器级位置缓冲），此处保留偏移定义。
 pub const SD_REG_LPIB: u64 = 0x04;
@@ -937,15 +944,23 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
 
         if !bcis {
             // 超时或非 BCIS 中断。若长时间没有任何 BCIS，说明流没在跑。
+            // 【本仓修订】心跳计数只统计 **超时轮**（!got_irq）：got_irq=true
+            // 的非 BCIS 交付（闩锁残留在下一次 wait 立即返回）是流水线的正常
+            // 形态，不该推进"断供"计数，否则每轮都触发心跳刷屏（实测 24MB）。
+            // 但计数阈值内的形态照常可见：阈值到达时无论 got_irq 真伪都打印，
+            // 覆盖"闩锁黏滞"这种最诡异的形态。
             if !got_irq {
                 idle_rounds += 1;
-                if idle_rounds % 30 == 1 {
-                    let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0);
-                    logf(format_args!(
-                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds, LPIB={lpib} fetched={} committed={} underruns={}\n",
-                        st.fetched_total, st.committed_total, st.db.underruns()
-                    ));
-                }
+            }
+            if idle_rounds % 30 == 1 && (!got_irq || idle_rounds == 1) {
+                let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0);
+                logln(
+                    alloc::format!(
+                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={}",
+                        sts, st.fetched_total, st.committed_total, st.db.underruns()
+                    )
+                    .as_bytes(),
+                );
             }
             let _ = libsys::yield_now();
             continue;
@@ -1034,6 +1049,15 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                 // 记账错位放大成持续重复+周期性爆音的。
                 let real = st.chunk_filled[completed];
                 let mut commit_ok = true;
+                if st.rotations <= 4 {
+                    let rot = st.rotations;
+                    logln(
+                        alloc::format!(
+                            "[intel-hda] rotate#{rot}: completed={completed} to_fill={to_fill} real={real}",
+                        )
+                        .as_bytes(),
+                    );
+                }
                 if real > 0 {
                     match libsys::audio::commit(real) {
                         Ok(()) => {
@@ -1307,6 +1331,28 @@ fn start_streaming_playback(
 
     // 7. 流描述符：SRST 握手 -> CBL/LVI/FMT/BDL -> 中断使能 -> RUN。
     let (stream_idx, sd_base) = hda_out_stream_location(mmio)?;
+    // **控制器级中断使能**（【本仓修订】第二处缺环）：INTCTL(0x20) 的
+    // SIE（Stream Interrupt Enable，输出流 = bits 5:0 对应流 0..5）与
+    // CIE（bit 31，控制器全局）必须置位，SDSTS 里锁存的 BCIS 才会被
+    // 推上设备中断线。旧版只配了流级使能（且先前连 IOCE 都漏了），
+    // 中断在控制器内部就被门掉了——"DMA 在跑、host 永远等不到 IRQ"。
+    // 先读改写保留其它使能位（当前无其它消费者，防御性保留）。
+    let intctl = mmio.read32(REG_INTCTL).unwrap_or(0);
+    mmio.write32(
+        REG_INTCTL,
+        (intctl & !((1u32 << stream_idx as u32) | INTCTL_CIE))
+            | (1u32 << stream_idx as u32)
+            | INTCTL_CIE,
+    );
+    let intctl_rb = mmio.read32(REG_INTCTL).unwrap_or(0);
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: INTCTL={intctl_rb:#010x} (SIE[{stream_idx}]={} CIE={})",
+            (intctl_rb >> stream_idx as u32) & 1,
+            (intctl_rb >> 31) & 1
+        )
+        .as_bytes(),
+    );
     mmio.write32(sd_base + SD_REG_CTL, SD_CTL_STREAM_RESET);
     let mut srst_ok = false;
     for _ in 0..100_000u32 {
@@ -1325,17 +1371,24 @@ fn start_streaming_playback(
         }
         let _ = yield_now();
     }
-    logf(format_args!("[intel-hda] A3: SRST set_ack={srst_ok} clr_ack={srst_clr} idx={stream_idx} base={sd_base:#x}\n"));
+    // 【本仓修订】SRST/RUN 里程碑改 logln：起流成败是用户可见故障的第一分水岭。
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: SRST set_ack={srst_ok} clr_ack={srst_clr} idx={stream_idx} base={sd_base:#x}",
+        )
+        .as_bytes(),
+    );
 
     mmio.write32(sd_base + SD_REG_BDLPL, (bdl_phys & 0xffff_ffff) as u32);
     mmio.write32(sd_base + SD_REG_BDLPU, (bdl_phys >> 32) as u32);
     mmio.write32(sd_base + SD_REG_CBL, (STREAM_CHUNK_BYTES * intel_hda::BDL_ENTRIES) as u32);
     mmio.write16(sd_base + SD_REG_LVI, (intel_hda::BDL_ENTRIES - 1) as u16);
     mmio.write16(sd_base + SD_REG_FMT, STREAM_FMT as u16);
-    // **中断使能**：不置 IE，BCIS 不会变成设备中断，A3 会永远等不到。
-    mmio.write8(sd_base + SD_REG_ICS, SD_ICS_IE as u8);
-    let ics_rb = mmio.read8(sd_base + SD_REG_ICS).unwrap_or(0);
-    logf(format_args!("[intel-hda] A3: ICS={ics_rb:#04x} (IE must be set for BCIS interrupts)\n"));
+    // **中断使能**：BCIS 的交付使能位是 **SDCTL.IOCE（bit 2）**，不是任何独立
+    // 寄存器。旧实现向偏移 0x02 写了一个自造的 "ICS/IE"——0x02 落在 SDCTL 的
+    // bits 16-23（保留区），写无效：BCIS 从未变成设备中断，stream_loop 永远
+    // 等不到完成通知，ring 永不 commit → 写者 EAGAIN stall（所有者实测）。
+    // IOCE 与 DMA_START 一并在下方起流写入（先于 RUN 编程，符合 HDA 规范次序）。
 
     // 回读描述符寄存器，确认控制器真的收下了。
     let rdbdlpl = mmio.read32(sd_base + SD_REG_BDLPL).unwrap_or(0);
@@ -1350,18 +1403,24 @@ fn start_streaming_playback(
         "[intel-hda] A3: SD rb BDLPL={rdbdlpl:#010x} CBL={rdcbl:#x} LVI={rdlvi} FMT={rdfmt:#06x} desc_ok={desc_ok}\n"
     ));
 
-    // 8. 起流。
+    // 8. 起流。**IOCE 与 RUN 同一写**：BCIS 使能必须随 RUN 生效，否则第一个
+    // BDL 条目播完也不产生中断（本轮 stall 的根因）。
     mmio.write32(
         sd_base + SD_REG_CTL,
-        ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK) | SD_CTL_DMA_START,
+        ((STREAM_TAG << SD_CTL_TAG_SHIFT) & SD_CTL_TAG_MASK)
+            | SD_CTL_IOCE
+            | SD_CTL_DMA_START,
     );
     st.db.mark_running();
     let ctl_rb = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
-    logf(format_args!(
-        "[intel-hda] A3: stream RUN: CTL={ctl_rb:#010x} (tag {} run {}) - entering IRQ-driven loop\n",
-        (ctl_rb & SD_CTL_TAG_MASK) >> SD_CTL_TAG_SHIFT,
-        (ctl_rb & SD_CTL_DMA_START) != 0
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: stream RUN: CTL={ctl_rb:#010x} (tag {} run {}) - entering IRQ-driven loop",
+            (ctl_rb & SD_CTL_TAG_MASK) >> SD_CTL_TAG_SHIFT,
+            (ctl_rb & SD_CTL_DMA_START) != 0
+        )
+        .as_bytes(),
+    );
 
     // 9. 进入中断驱动的双缓冲轮转循环（不返回）。
     stream_loop(uio_id, mmio, sd_base, st)
