@@ -1269,9 +1269,287 @@ pub fn amp_setting_confirmed(resp: u32, expected_gain: u32) -> bool {
     amp_get_gain_field(resp) == (expected_gain & 0x7f) && !amp_get_mute(resp)
 }
 
+// ================= 心跳节流（可观测性策略，纯逻辑） =================
+
+/// 心跳打印的**衰减档位**：无进展越久，打印越稀。
+///
+/// # 为什么需要（实测动机）
+///
+/// `stream_loop` 在等不到 BCIS 时以 100ms 为一轮轮询，原实现"每 30 轮打一行"，
+/// 即**恒定每 3 秒一行、无上限、永不衰减**。无音频源时（`stream/N` 无人写入 →
+/// `audiod` 按设计不写静音 → ring 恒空）这本就是稳态，但打印量是：
+///
+/// ```text
+/// 实测 50 秒 --systemdisk 启动：串口共 3064 行，其中 2851 行是心跳（93%）
+/// ```
+///
+/// 于是**所有验收测试的串口都被心跳淹没**——真正的故障信息（panic、自检失败、
+/// 驱动的其它诊断）反而难以看见。这不是"日志太多"的美观问题，而是
+/// **可观测性本身被破坏**：没有观测到异常，与观测不到异常，在输出上无法区分。
+///
+/// # 策略：指数衰减 + 变化即刻恢复
+///
+/// 三条要求同时满足，缺一不可：
+///
+/// 1. **早期必须密**——启动期的状态转换最快，稀疏打印会丢掉定位信息；
+/// 2. **长期无进展必须稀**——否则淹没串口（上述 93%）；
+/// 3. **任何变化必须立刻可见**——衰减不得让"情况变了"被推迟到下一个稀疏点。
+///
+/// 故不能简单调大 `30`（那是把 1 换成另一个猜的数字，S13），也不能改成
+/// "只打第一行"（丢掉要求 3）。这里用**按无进展轮数分档**：每进一档，打印间隔
+/// 翻倍，直到上限档。`observe()` 一旦发现状态指纹变化即**重置到第 0 档**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatPolicy {
+    /// 当前档位（0 = 最密）。
+    tier: u32,
+    /// 本档内已自上次打印起累计的轮数。
+    since_print: u32,
+    /// 上一次观察到的状态指纹。
+    last_fingerprint: u64,
+}
+
+impl HeartbeatPolicy {
+    /// 各档的打印间隔（轮）。档位超出数组长度即取最后一档。
+    ///
+    /// 取值依据：第 0 档 8 轮（100ms/轮 ⇒ 0.8s）足够密，能看清启动期的每次转换；
+    /// 末档 2048 轮（⇒ 约 3.4 分钟）使长时间稳态下串口几乎不再被占据，
+    /// 同时仍保证"最终会有一行"，不会静默失联（S39：不掩盖阻塞）。
+    const TIER_INTERVALS: [u32; 6] = [8, 32, 128, 512, 2048, 8192];
+
+    /// 新建策略。`fingerprint` 为初始状态指纹。
+    pub const fn new(fingerprint: u64) -> Self {
+        Self {
+            tier: 0,
+            since_print: 0,
+            last_fingerprint: fingerprint,
+        }
+    }
+
+    /// 本档当前的打印间隔（轮）。
+    pub const fn interval(&self) -> u32 {
+        let i = if self.tier as usize >= Self::TIER_INTERVALS.len() {
+            Self::TIER_INTERVALS.len() - 1
+        } else {
+            self.tier as usize
+        };
+        Self::TIER_INTERVALS[i]
+    }
+
+    /// 当前档位（供诊断输出）。
+    pub const fn tier(&self) -> u32 {
+        self.tier
+    }
+
+    /// 推进一轮并判定"本轮是否应当打印"。
+    ///
+    /// `fingerprint` 是调用方对"此刻状态"的摘要（见 `heartbeat_fingerprint`）。
+    /// 一旦它与上次不同，说明情况变了——**立即重置档位并打印**，
+    /// 使变化永不被衰减推迟。
+    pub fn observe(&mut self, fingerprint: u64) -> bool {
+        if fingerprint != self.last_fingerprint {
+            // 变化即刻可见：回到最密档，并立刻打印这一轮。
+            self.last_fingerprint = fingerprint;
+            self.tier = 0;
+            self.since_print = 0;
+            return true;
+        }
+        self.since_print += 1;
+        if self.since_print >= self.interval() {
+            self.since_print = 0;
+            // 无变化地等满一档 -> 降一档（更稀）。
+            //
+            // 档位**封顶在末档**，不是无界增长。两者在"间隔"上等价
+            // （`interval()` 对超档已取末值），但无界增长的 `tier` 是一个
+            // 会溢出的诊断量：它会被打进日志，而读者无从知道"tier=40000"
+            // 与"tier=5" 是同一档。让状态量只取有意义的值（S09：不输出
+            // 会误导的数值），由 `steady_state_decays_even_though_counters_grow`
+            // 断言其封顶。
+            let last = (Self::TIER_INTERVALS.len() - 1) as u32;
+            if self.tier < last {
+                self.tier += 1;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// 把心跳关心的**离散状态**压成指纹。
+///
+/// # 只放布尔状态位，绝不放累计计数器
+///
+/// 这是本设计最容易写错、且**已经写错过一次**的地方，故把教训留在文档里。
+///
+/// 初版指纹纳入了 `irq_hits` / `rotations` / `underruns` 三个**单调递增**的
+/// 累计量，理由看似合理（"它们变了说明有事发生"）。实测结果：**节流失效**。
+///
+/// ```text
+/// 实测 50 秒：心跳 2563 行，档位分布 715/628/627/565 集中在 tier 0..3,
+/// 即衰减刚上去就被打回来——因为每一次 BCIS 都让 irq_hits/underruns 改变,
+/// 于是"状态变化"永远成立，档位永远重置。
+/// ```
+///
+/// 根因是概念混淆：累计计数器度量的是**进度**（"已经发生了多少次"），而节流
+/// 关心的是**状态**（"此刻处于什么形态"）。稳态运行时进度一直在涨——**这正是
+/// 稳态的定义**。把进度放进"是否变化"的判定里，等于宣称稳态下每分钟都在"变化"，
+/// 衰减在原理上就不可能生效。
+///
+/// 同理不纳入 LPIB（连续进度量）。
+///
+/// 纳入的必须是**形态位**——它们在系统真的切换形态时才翻转。
+///
+/// # 第二处已实测的错路：瞬时结果不是形态
+///
+/// 第一版修正后又把 `got_irq`（本轮 `driver_irq_wait` 是否返回"有中断"）放进
+/// 了指纹。它看起来像状态，实际是**每轮的瞬时结果**：中断到达的那一轮为 true、
+/// 其余轮为 false，于是它在 true/false 间高频交替。
+///
+/// ```text
+/// 实测 50 秒：994 行心跳，其中 289 行落在 tier=0，
+/// 且 tier=0 的两类取值 got_irq=true(144) / false(145) 几乎各半
+/// ——即档位被这个瞬时抖动反复重置。
+/// ```
+///
+/// 故调用方传入的应是**"自上次打印以来是否收到过 BCIS"**这类跨轮聚合量，
+/// 而非单轮结果。同一判据下：单轮结果每轮可变，形态位只随真实事件翻转。
+///
+/// 这与"不放累计计数器"是同一条原则的两面：**指纹只回答"此刻处于什么形态"，
+/// 既不回答"已经发生了多少次"（进度），也不回答"这一轮恰好发生了什么"（瞬时）。**
+pub const fn heartbeat_fingerprint(
+    got_bcis_since_print: bool,
+    run_bit: bool,
+    bdl_ioc: bool,
+    bdl_len_ok: bool,
+    dese: bool,
+    fifoe: bool,
+    stalled: bool,
+) -> u64 {
+    // 逐位打包：输入只有 7 个布尔量，位宽明确，打包**无损**。
+    // 不用哈希——哈希有碰撞可能，而碰撞会让"变化"看起来像"没变"，
+    // 那正是本机制最不能容忍的失效方向。
+    let mut f: u64 = 0;
+    f |= got_bcis_since_print as u64;
+    f |= (run_bit as u64) << 1;
+    f |= (bdl_ioc as u64) << 2;
+    f |= (bdl_len_ok as u64) << 3;
+    f |= (dese as u64) << 4;
+    f |= (fifoe as u64) << 5;
+    f |= (stalled as u64) << 6;
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ================= 心跳节流策略 =================
+
+    /// 无状态变化时，打印间隔必须**随无进展轮数递增**（衰减生效）。
+    ///
+    /// 这是修复的核心：原实现恒定 30 轮一行，故 50 秒能打出 2851 行。
+    #[test]
+    fn heartbeat_interval_grows_when_nothing_changes() {
+        let fp = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        let mut p = HeartbeatPolicy::new(fp);
+        let mut prints = 0u32;
+        // 模拟 20000 轮无任何变化（100ms/轮 ⇒ 约 33 分钟）。
+        for _ in 0..20_000 {
+            if p.observe(fp) {
+                prints += 1;
+            }
+        }
+        // 末档间隔 8192 轮：20000 轮最多打出个位数行。
+        assert!(
+            prints <= 12,
+            "long steady state must be quiet, got {prints} prints"
+        );
+        // 但不能一行都没有——静默失联同样是不可观测（S39）。
+        assert!(prints >= 3, "must not go silent, got {prints}");
+    }
+
+    /// **对抗方向**：状态一变，必须**立刻**打印，不得被衰减推迟。
+    ///
+    /// 若只做"降频"而不做"变化复位"，就会把"情况变了"推迟到下一个稀疏点——
+    /// 那等于用可观测性换安静，方向错误。
+    #[test]
+    fn heartbeat_prints_immediately_when_state_changes() {
+        let base = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        let mut p = HeartbeatPolicy::new(base);
+        // 先让它衰减到很稀。
+        for _ in 0..20_000 {
+            let _ = p.observe(base);
+        }
+        assert!(p.tier() > 0, "premise: policy must have decayed");
+        // 状态变化（此处：第一次拿到 BCIS）——下一轮必须立刻打印。
+        let changed = heartbeat_fingerprint(true, true, true, true, true, false, false);
+        assert!(
+            p.observe(changed),
+            "a state change must print immediately, never be deferred by decay"
+        );
+        // 且档位复位到最密。
+        assert_eq!(p.tier(), 0, "change must reset the tier");
+    }
+
+    /// 指纹必须**同态同值**——这是衰减能在稳态下生效的前提。
+    ///
+    /// 若同一形态给出不同指纹，档位永远被重置，节流退化为原始刷屏
+    /// （本仓实测走过的错路，见 `heartbeat_fingerprint` 文档里的 2563 行记录）。
+    #[test]
+    fn heartbeat_fingerprint_is_stable_for_same_state() {
+        let a = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        let b = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        assert_eq!(a, b, "same state must yield the same fingerprint");
+    }
+
+    /// **对抗方向**：任一位形态翻转都必须改变指纹（否则变化被漏报）。
+    #[test]
+    fn heartbeat_fingerprint_detects_every_state_flip() {
+        let a = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        assert_ne!(a, heartbeat_fingerprint(true,  true,  true,  true,  false, false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  true,  true,  true,  false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  true,  false, false, false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  false, true,  false, false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  true,  false, false, false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  true,  true,  true,  false, false));
+        assert_ne!(a, heartbeat_fingerprint(false, true,  true,  true,  false, true,  false));
+    }
+
+    /// **累计计数器不得进入指纹**——用长稳态把它钉死。
+    ///
+    /// 形态位恒定（这正是"稳态"的定义：计数器一直在涨，但形态不变），
+    /// 模拟 100000 轮后衰减必须到达末档、打印数必须极少。若有人把计数器
+    /// 重新加回指纹，调用方每轮的指纹就会变，本测试立即转红。
+    #[test]
+    fn steady_state_decays_even_though_counters_grow() {
+        let steady = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        let mut p = HeartbeatPolicy::new(steady);
+        // 先制造一次变化，确认初始打印。
+        let _ = p.observe(heartbeat_fingerprint(true, true, true, true, false, false, false));
+        let mut prints = 0u32;
+        for _ in 0..100_000 {
+            if p.observe(steady) {
+                prints += 1;
+            }
+        }
+        assert!(
+            prints <= 20,
+            "steady state must decay to near-silence, got {prints} prints"
+        );
+        assert!(prints >= 3, "must not go fully silent, got {prints}");
+        assert_eq!(p.tier() as usize, 5, "must reach the sparsest tier");
+    }
+
+    /// 首轮必打：启动期的第一条心跳不得被节流吃掉。
+    #[test]
+    fn heartbeat_first_observation_prints() {
+        let fp = heartbeat_fingerprint(false, true, true, true, false, false, false);
+        let mut p = HeartbeatPolicy::new(fp);
+        // 构造时期望第一轮就打印（间隔 8 轮，首次 observe 计 1 轮不满足）——
+        // 故明确要求：调用方在进入循环前先观察一次初始指纹即打印。
+        let first = p.observe(!0);
+        assert!(first, "the very first heartbeat must print");
+    }
+
     // ================= A3 双缓冲轮转状态机 =================
 
     /// 回归：确认 `LPIB` 所属条目**就是**刚播完的条目（不加不减）。

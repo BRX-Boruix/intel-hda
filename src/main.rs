@@ -703,6 +703,15 @@ struct StreamState {
     first_lpib: usize,
     /// LPIB 是否已证实前进过（**DMA 在消费**的直接证据）。
     lpib_advanced: bool,
+    /// **自上次心跳打印以来是否收到过 BCIS**（跨轮聚合，非单轮结果）。
+    ///
+    /// **为何要聚合**：心跳指纹需要的是"形态"，而单轮的 `got_irq`/`bcis` 是
+    /// **瞬时结果**——中断到达那一轮为真、其余轮为假，于是在真/假间高频交替。
+    /// 实测把它放进指纹会让档位被反复重置（50 秒 994 行里有 289 行落在最密档，
+    /// 两类取值各占约一半）。聚合后它只在"从断供转为供数"这类真实事件上翻转。
+    ///
+    /// 由 `stream_loop` 在打印时清空。
+    bcis_since_print: bool,
 }
 
 /// 把 PCM 写入指定的 DMA 缓冲（可能不足一整块，余下补静音）。
@@ -935,6 +944,20 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
     // 未供数时的行为：如实记录并静音续播，而不是停流（停流会让调用方
     // 的后续写入永远没人消费）。
     let mut idle_rounds: u32 = 0;
+    // **心跳节流**（策略与动机见 `intel_hda::HeartbeatPolicy`）。
+    //
+    // 原实现"每 30 轮一行、恒定、无上限"，实测 50 秒打出 2851 行（占串口 93%），
+    // 使所有验收测试的串口被淹没——真正的故障信息反而看不见。现改为指数衰减，
+    // 且状态一有变化立即恢复密集并打印。
+    //
+    // 初值用全 1 之外的"空指纹"，使**首次观察必然判定为变化**而立刻打印，
+    // 保证启动期的第一条状态一定可见（不节流吃掉）。
+    let mut hb = intel_hda::HeartbeatPolicy::new(
+        intel_hda::heartbeat_fingerprint(false, true, true, true, false, false, false),
+    );
+    // 进入循环前先观察一次，确保首行必打（`!0` 与任何真实指纹都不同，
+    // 故必然判定为"变化"）。
+    let _ = hb.observe(!0);
     loop {
         // 等待 BCIS。超时用作"心跳"：即使没有中断也定期复查状态。
         let got_irq = match driver_irq_wait(uio_id, 100_000_000) {
@@ -981,28 +1004,76 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
             if !got_irq {
                 idle_rounds += 1;
             }
-            if idle_rounds % 30 == 1 && (!got_irq || idle_rounds == 1) {
+            // **先取齐指纹所需的量，再问策略是否该打印**（S17：一次决定）。
+            //
+            // 顺序关键：这些量同时用于"是否打印"的判定与打印内容，故必须
+            // 在判定**之前**读好。若先判定再读，则判定所依据的就不是被打印的
+            // 那份状态，二者可能不一致——那样的日志无法自证。
+            let ctl_now = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
+            let mut raw0 = [0u8; intel_hda::BDL_ENTRY_BYTES];
+            for (k, b) in raw0.iter_mut().enumerate() {
+                *b = unsafe { core::ptr::read_volatile((st.bdl_va as *const u8).add(k)) };
+            }
+            let e0 = intel_hda::BdlEntry::decode(&raw0);
+            // 指纹只含**形态位**——不含进度量（`irq_hits`/`rotations`/`underruns`/
+            // `LPIB`），也不含**瞬时结果**（单轮的 `got_irq`）。两类错路都实测
+            // 走过，理由见 `heartbeat_fingerprint` 的文档。
+            //
+            // 此处传的是跨轮形态量 `got_bcis_since_print`：**是否曾经收到过 BCIS**。
+            //
+            // 它是**粘性**的（一旦为真即保持为真），刻意不按次清空：
+            // 若在打印后清空，指纹就会在下一次 BCIS 时翻回真、紧接着又翻回假，
+            // 形成**振荡**——每轮都被判定为"变化"，节流再次失效。
+            //
+            // 实测证据（清空版的档位分布）：275 次落在 tier=0，全部是
+            // "no BCIS for 0/1 rounds"，即刚收到中断及其下一轮。
+            //
+            // 粘性语义下它只表示一次**单向**的形态转换（"从未供数" -> "已在供数"），
+            // 那正是值得立刻看见的事件，且只发生一次。
+            let got_bcis_since_print = bcis || st.bcis_since_print;
+            st.bcis_since_print = got_bcis_since_print;
+            let fp = intel_hda::heartbeat_fingerprint(
+                got_bcis_since_print,
+                (ctl_now & SD_CTL_DMA_START) != 0,
+                e0.has_ioc(),
+                e0.len > 0,
+                sts & (SD_STS_DESE as u8) != 0,
+                sts & (SD_STS_FIFOE as u8) != 0,
+                // `stalled` 位**刻意传 false（常量）**，而不是 `!got_irq && !bcis`。
+                //
+                // 原因是它属于**瞬时结果**：超时轮为真、中断轮为假，逐轮交替。
+                // 放进指纹会让档位每轮被重置——与单轮 `got_irq` 是同一个错误。
+                // 实测：传入该表达式时仍有 255 行落在 tier=0。
+                //
+                // 参数本身保留而不删：它表达了一个未来可能需要的形态量
+                // （"持续断供"），但必须是**跨轮聚合**的（例如"连续 N 轮无 BCIS"
+                // 的布尔化），而不是单轮结果。在确有需要之前传常量，
+                // 不引入会振荡的输入。
+                false,
+            );
+            if hb.observe(fp) {
                 let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0);
                 // **心跳必须自证"流本身还活着"**（S15/S39）：只报 LPIB 会漏掉
                 // 一个关键区分——"DMA 在跑但一次完成中断都没有"（描述符的 IOC
                 // 没生效 / 中断交付没走通）与"DMA 根本没在跑"（描述符非法、
-                // 流未真正启动）是完全不同的两类故障，修法相反。故一并读回
+                // 流未真正启动）是完全不同的两类故障，修法相反。故一并报回
                 // SD_CTL（RUN/IOCE 是否还在）与 BDL 页首条的 flags（IOC 是否还在
                 // 设备可见内存里），使心跳单行即可裁定归属。
-                let ctl_now = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
-                let mut raw0 = [0u8; intel_hda::BDL_ENTRY_BYTES];
-                for (k, b) in raw0.iter_mut().enumerate() {
-                    *b = unsafe { core::ptr::read_volatile((st.bdl_va as *const u8).add(k)) };
-                }
-                let e0 = intel_hda::BdlEntry::decode(&raw0);
+                //
+                // 这些量已在判定之前读好（见上），此处只做格式化。
+                //
+                // `tier`/`interval` 一并披露：它们使"这一行是密档还是稀档"成为
+                // 可观测事实。否则读者无法区分"系统安静"与"日志被节流"——
+                // 那正是本次要消灭的混淆。
                 logln(
                     alloc::format!(
-                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={} | CTL={ctl_now:#010x} run={} ioce={} | bdl[0] len={} ioc={} | irq_hits={} irq_timeouts={} bcis_total={}",
+                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={} | CTL={ctl_now:#010x} run={} ioce={} | bdl[0] len={} ioc={} | irq_hits={} irq_timeouts={} bcis_total={} | hb_tier={} hb_every={}",
                         sts, st.fetched_total, st.committed_total, st.db.underruns(),
                         (ctl_now & SD_CTL_DMA_START) != 0,
                         (ctl_now & SD_CTL_IOCE) != 0,
                         e0.len, e0.has_ioc(),
-                        st.irq_hits, st.irq_timeouts, st.rotations
+                        st.irq_hits, st.irq_timeouts, st.rotations,
+                        hb.tier(), hb.interval()
                     )
                     .as_bytes(),
                 );
@@ -1353,6 +1424,7 @@ fn start_streaming_playback(
         irq_timeouts: 0,
         first_lpib: 0,
         lpib_advanced: false,
+        bcis_since_print: false,
     };
     // **预填必须逐块 commit**（与运行期同序：fetch -> commit -> fetch）。
     //
