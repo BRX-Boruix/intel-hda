@@ -1065,8 +1065,30 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                 // `tier`/`interval` 一并披露：它们使"这一行是密档还是稀档"成为
                 // 可观测事实。否则读者无法区分"系统安静"与"日志被节流"——
                 // 那正是本次要消灭的混淆。
-                logln(
-                    alloc::format!(
+                //
+                // 【分类修正】此处由 `logln` 改为 `logf`，即**纳入 `--quiet` 门控**。
+                //
+                // 旧实现把它当"结论行"用 `logln` 无条件输出。那是**分类错误**：
+                // `logln` 的既定语义是"错误/结论行必须可见"（见其文档），
+                // 而周期心跳是**例行巡检**，不是错误、也不是结论——稳态下它
+                // 的输出恒为"无事发生"，信息量为零。
+                //
+                // 后果实测（用户反馈）：init 以 `--quiet` 拉起本驱动，但心跳不受
+                // 该门控，于是它作为一个**后台**进程持续往串口写，而 `--serial`
+                // 直连 stdio —— 每一行都**直接插进交互终端**，落在 `username:`
+                // 提示符与用户输入之间：
+                //
+                //     username: [intel-hda] stream heartbeat: no BCIS for 270 rounds ...
+                //     login: authentication failed
+                //
+                // 即使用户**没有在操作**，它也会周期性打断会话。这不是"频率"
+                // 能解决的问题：只要它无条件周期输出，就永远会与交互争同一行。
+                //
+                // 归入 `--quiet` 后：正常运行完全静默，需要排查时不带 `--quiet`
+                // 手动拉起即可拿到全部巡检信息；而**真正的故障**仍走 `logln`
+                // （BCIS 首次到达、LPIB 未前进、描述符错误等），不受影响。
+                logf(
+                    format_args!(
                         "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={} | CTL={ctl_now:#010x} run={} ioce={} | bdl[0] len={} ioc={} | irq_hits={} irq_timeouts={} bcis_total={} | hb_tier={} hb_every={}",
                         sts, st.fetched_total, st.committed_total, st.db.underruns(),
                         (ctl_now & SD_CTL_DMA_START) != 0,
@@ -1074,8 +1096,7 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                         e0.len, e0.has_ioc(),
                         st.irq_hits, st.irq_timeouts, st.rotations,
                         hb.tier(), hb.interval()
-                    )
-                    .as_bytes(),
+                    ),
                 );
             }
             let _ = libsys::yield_now();
@@ -1180,14 +1201,18 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                 // 于是"第 5 次之后没打印"与"第 5 次之后没发生"在日志上
                 // **完全无法区分**——这正是 TODO §6.12.1 记录过的可观测性
                 // 错误，而它恰好掩盖了本部件最核心的问题（BCIS 究竟交付了几
-                // 次）。现在：逐条打印只覆盖前 4 次（避免刷屏），但心跳每轮
-                // 都携带 `bcis_total`/`irq_hits` 的无上限累计值，故"没打印"
-                // 不再等于"没发生"。
+                // 次）。
+                //
+                // 【现状修正】本行末尾原先写"totals are in the heartbeat"，
+                // 但心跳已归入 `--quiet` 门控（见心跳处的分类修正说明），
+                // 正常运行下**不会打印**——那句指引因此是**误导的**（S09：
+                // 不含会把人引向不存在之物的信息）。改为如实说明累计值的
+                // 获取方式：不带 `--quiet` 拉起即可看到心跳携带的全量计数。
                 if st.rotations <= 4 {
                     let rot = st.rotations;
                     logln(
                         alloc::format!(
-                            "[intel-hda] rotate#{rot}: completed={completed} to_fill={to_fill} real={real} (first 4 only; totals are in the heartbeat)",
+                            "[intel-hda] rotate#{rot}: completed={completed} to_fill={to_fill} real={real} (first 4 only; cumulative totals are in the periodic heartbeat, which needs --quiet off)",
                         )
                         .as_bytes(),
                     );
