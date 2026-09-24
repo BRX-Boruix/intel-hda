@@ -462,10 +462,13 @@ fn hda_out_stream_location(m: &HdaMmio) -> Result<(u64, u64), Error> {
     let n_in = iss as u64 + 1;          // 输入流条数
     // 规范索引分配：存在输入流时输入占索引 0..n_in，输出自 n_in 起；否则输出自 0 起。
     let first_out = if n_in > 0 { n_in } else { 0 };
-    logf(format_args!(
-        "[intel-hda] GCAP={gcap:#06x} OSS={oss} ISS={iss} -> first OUT index={first_out} base={:#x}\n",
-        0x80 + first_out * 0x20
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] GCAP={gcap:#06x} OSS={oss} ISS={iss} -> first OUT index={first_out} base={:#x}",
+            0x80 + first_out * 0x20
+        )
+        .as_bytes(),
+    );
     Ok((first_out, 0x80 + first_out * 0x20))
 }
 
@@ -662,6 +665,13 @@ struct StreamState {
     db: intel_hda::DoubleBuffer,
     /// 每半块的 DMA 缓冲用户 VA（2 条）。
     buf_va: [u64; intel_hda::BDL_ENTRIES],
+    /// BDL 页的用户 VA（CPU 侧可读回，用于运行期核对描述符是否仍如我们所写）。
+    ///
+    /// **为何带进来**（S15）：`stream_loop` 的心跳需要读回 BDL 首条以证明
+    /// "IOC 位仍在设备可见内存里"。此前该地址只存在于 `start_streaming_playback`
+    /// 的局部作用域，运行期无法核对——而"描述符的 IOC 丢了"恰恰是最难
+    /// 定位的一类故障（DMA 照跑、不报错、只是没有完成中断）。
+    bdl_va: u64,
     // 注：物理地址**不进** StreamState。BDL 在起流前已按物理地址编程完毕，
     // 运行期轮转只需虚拟地址（CPU 侧填数据）。曾把 buf_phys 存进来，编译期
     // 警告指出它**从未被读取**——那是无效状态，已删除。需要时由 buf_va 重新
@@ -679,6 +689,16 @@ struct StreamState {
     committed_total: u64,
     /// 已处理的 BCIS 次数（活性校验用，见 `stream_loop`）。
     rotations: u64,
+    /// **真中断**轮数：`driver_irq_wait` 以"有中断"返回的次数（无上限累计）。
+    ///
+    /// **为何必须无上限**（TODO §6.12.1 的教训）：先前只用 `rotations <= 4`
+    /// 打印前四次轮转，于是"第 5 次以后没打印"与"第 5 次以后没发生"**无法
+    /// 区分**——这恰好掩盖了本部件的核心故障（BCIS 到底交付了几次）。
+    /// 计数不设上限，且随心跳一并披露，使"没打印"不再等于"没发生"。
+    irq_hits: u64,
+    /// **超时**轮数：`driver_irq_wait` 以"无中断"返回的次数（无上限累计）。
+    /// 与 `irq_hits` 一起构成"中断交付率"，是 half-drop 协议是否闭合的直接证据。
+    irq_timeouts: u64,
     /// 首次 BCIS 时的 LPIB（作为"是否前进"的基线）。
     first_lpib: usize,
     /// LPIB 是否已证实前进过（**DMA 在消费**的直接证据）。
@@ -929,6 +949,15 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
             }
         };
 
+        // **中断交付计数（无上限）**：`got_irq` 是内核 `driver_irq_wait` 的
+        // 返回值——true 表示"确有中断待服务"，false 表示"超时"。两者分别
+        // 累计，使"中断交付率"成为可观测事实而非推断。
+        //
+        // 这一对计数是裁定 half-drop 协议（交付端 mask / 等待端 unmask）是否
+        // 真正闭合的**唯一直接证据**：若 `irq_hits` 长期为 0 而 `rotations`
+        // 在涨，说明 BCIS 事件在设备侧产生、却从未交付到用户态。
+        if got_irq { st.irq_hits += 1; } else { st.irq_timeouts += 1; }
+
         // 读 SD_STS：确认是不是 BCIS，并**清位**（写 1 清除）。
         let sts = mmio.read8(sd_base + SD_REG_STS).unwrap_or(0);
         if sts & (SD_STS_DESE as u8) != 0 {
@@ -954,10 +983,26 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
             }
             if idle_rounds % 30 == 1 && (!got_irq || idle_rounds == 1) {
                 let lpib = mmio.read32(sd_base + SD_REG_LPIB).unwrap_or(0);
+                // **心跳必须自证"流本身还活着"**（S15/S39）：只报 LPIB 会漏掉
+                // 一个关键区分——"DMA 在跑但一次完成中断都没有"（描述符的 IOC
+                // 没生效 / 中断交付没走通）与"DMA 根本没在跑"（描述符非法、
+                // 流未真正启动）是完全不同的两类故障，修法相反。故一并读回
+                // SD_CTL（RUN/IOCE 是否还在）与 BDL 页首条的 flags（IOC 是否还在
+                // 设备可见内存里），使心跳单行即可裁定归属。
+                let ctl_now = mmio.read32(sd_base + SD_REG_CTL).unwrap_or(0);
+                let mut raw0 = [0u8; intel_hda::BDL_ENTRY_BYTES];
+                for (k, b) in raw0.iter_mut().enumerate() {
+                    *b = unsafe { core::ptr::read_volatile((st.bdl_va as *const u8).add(k)) };
+                }
+                let e0 = intel_hda::BdlEntry::decode(&raw0);
                 logln(
                     alloc::format!(
-                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={}",
-                        sts, st.fetched_total, st.committed_total, st.db.underruns()
+                        "[intel-hda] stream heartbeat: no BCIS for {idle_rounds} rounds (got_irq={got_irq}) STS={:#04x} LPIB={lpib} fetched={} committed={} underruns={} | CTL={ctl_now:#010x} run={} ioce={} | bdl[0] len={} ioc={} | irq_hits={} irq_timeouts={} bcis_total={}",
+                        sts, st.fetched_total, st.committed_total, st.db.underruns(),
+                        (ctl_now & SD_CTL_DMA_START) != 0,
+                        (ctl_now & SD_CTL_IOCE) != 0,
+                        e0.len, e0.has_ioc(),
+                        st.irq_hits, st.irq_timeouts, st.rotations
                     )
                     .as_bytes(),
                 );
@@ -991,14 +1036,23 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
         st.rotations += 1;
         if st.rotations == 1 {
             st.first_lpib = lpib;
-            logf(format_args!("[intel-hda] stream: first BCIS, LPIB={lpib} (DMA started)\n"));
+            // **不受 --quiet 门控**：这是"BCIS 到底来过没有"的第一条直接证据，
+            // 此前它是 logf，被 --quiet 静默——于是日志上"第一次 BCIS 没打印"
+            // 与"第一次 BCIS 没发生"无法区分（TODO §6.12.1 同类错误）。
+            logln(
+                alloc::format!("[intel-hda] stream: first BCIS, LPIB={lpib} (DMA started)")
+                    .as_bytes(),
+            );
         } else if lpib != st.first_lpib && !st.lpib_advanced {
             st.lpib_advanced = true;
-            logf(format_args!(
-                "[intel-hda] stream: LPIB advanced {first} -> {lpib} after {} BCIS (DMA is consuming)\n",
-                st.rotations,
-                first = st.first_lpib
-            ));
+            logln(
+                alloc::format!(
+                    "[intel-hda] stream: LPIB advanced {first} -> {lpib} after {} BCIS (DMA is consuming)",
+                    st.rotations,
+                    first = st.first_lpib
+                )
+                .as_bytes(),
+            );
         }
         if !st.lpib_advanced && st.rotations > 8 {
             logln(b"[intel-hda] stream: LPIB has NOT changed after 8 BCIS - DMA is not consuming (real fault)");
@@ -1049,11 +1103,20 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
                 // 记账错位放大成持续重复+周期性爆音的。
                 let real = st.chunk_filled[completed];
                 let mut commit_ok = true;
+                // **轮转诊断：前 4 次逐条打印，之后改由心跳披露累计值。**
+                //
+                // 【缺陷修正】原实现只在前 4 次打印，且**不打印累计值**。
+                // 于是"第 5 次之后没打印"与"第 5 次之后没发生"在日志上
+                // **完全无法区分**——这正是 TODO §6.12.1 记录过的可观测性
+                // 错误，而它恰好掩盖了本部件最核心的问题（BCIS 究竟交付了几
+                // 次）。现在：逐条打印只覆盖前 4 次（避免刷屏），但心跳每轮
+                // 都携带 `bcis_total`/`irq_hits` 的无上限累计值，故"没打印"
+                // 不再等于"没发生"。
                 if st.rotations <= 4 {
                     let rot = st.rotations;
                     logln(
                         alloc::format!(
-                            "[intel-hda] rotate#{rot}: completed={completed} to_fill={to_fill} real={real}",
+                            "[intel-hda] rotate#{rot}: completed={completed} to_fill={to_fill} real={real} (first 4 only; totals are in the heartbeat)",
                         )
                         .as_bytes(),
                     );
@@ -1200,30 +1263,76 @@ fn start_streaming_playback(
         buf_va[i] = driver_dma_alloc(STREAM_CHUNK_BYTES as u64)?;
         buf_phys[i] = driver_dma_phys(buf_va[i])?;
     }
-    logf(format_args!(
-        "[intel-hda] A3: bdl va={bdl_va:#x} phys={bdl_phys:#x}; buffers {:#x}/{:#x} ({STREAM_CHUNK_BYTES}B each)\n",
-        buf_phys[0], buf_phys[1]
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: bdl va={bdl_va:#x} phys={bdl_phys:#x}; buffers {:#x}/{:#x} ({STREAM_CHUNK_BYTES}B each)",
+            buf_phys[0], buf_phys[1]
+        )
+        .as_bytes(),
+    );
 
-    // 3. 写 BDL 两条描述符（各指向一个缓冲，末条置 IOC 以产生 BCIS）。
-    //    BDL 条目 = 16 字节：addr u64 @+0 | len u32 @+8 | flags u32 @+12。
-    for i in 0..intel_hda::BDL_ENTRIES {
+    // 3. 写 BDL 两条描述符（各指向一个缓冲，**每条都置 IOC** 以产生 BCIS）。
+    //
+    // 布局与 IOC 位的**唯一事实源在 lib.rs**（S15）：`intel_hda::BdlEntry`
+    // 负责编码，此处只做"把编码后的字节搬进 BDL 页"这一件事。旧版把布局
+    // （off+0 / off+8 / off+12 三段裸写）内联在这里，导致两个后果：
+    //   * 宿主单测无法覆盖字段落位（只能靠人眼看 hex）；
+    //   * 起流前无法回读比对——而"描述符到底写进去了没有"恰恰是本部件
+    //     唯一的故障面（见下方第 3b 步的判据说明）。
+    let entries: [intel_hda::BdlEntry; intel_hda::BDL_ENTRIES] =
+        core::array::from_fn(|i| intel_hda::BdlEntry::with_ioc(buf_phys[i], STREAM_CHUNK_BYTES as u32));
+    for (i, e) in entries.iter().enumerate() {
         let off = intel_hda::bdl_entry_offset(i);
+        let bytes = e.encode();
         let v = bdl_va as *mut u8;
-        unsafe {
-            for (k, b) in buf_phys[i].to_le_bytes().iter().enumerate() {
-                core::ptr::write_volatile(v.add(off + k), *b);
-            }
-            for (k, b) in (STREAM_CHUNK_BYTES as u32).to_le_bytes().iter().enumerate() {
-                core::ptr::write_volatile(v.add(off + 8 + k), *b);
-            }
-            // IOC（bit0）置位：播完本条产生中断。两条都置，使每次块完成都有 BCIS。
-            for (k, b) in 1u32.to_le_bytes().iter().enumerate() {
-                core::ptr::write_volatile(v.add(off + 12 + k), *b);
-            }
+        for (k, b) in bytes.iter().enumerate() {
+            unsafe { core::ptr::write_volatile(v.add(off + k), *b) };
         }
     }
     unsafe { core::arch::x86_64::_mm_sfence() };
+
+    // 3b. **BDL 回读校验**（S09：宁可报错，绝不带病起流）。
+    //
+    // 为何必须有：BCIS 的产生**完全依赖**描述符里的 `len` 与 `flags.IOC`
+    // 被设备正确读到（QEMU `intel_hda_xfer`：`if (bpl[be].len == bp &&
+    // (bpl[be].flags & 0x01)) st->ctl |= 1<<26;`）。若这两处有任何一位没
+    // 落到设备可见内存，症状是**静默的**：DMA 照跑、LPIB 照前进、DESE/FIFOE
+    // 全为 0，只是**一次完成中断都不产生**——驱动永远等不到 BCIS。
+    // 实测已观察到这一形态。此处逐条目回读并与编码值比对，不符即拒绝起流，
+    // 把"描述符没写对"与"中断交付没走通"这两类故障在**起流之前**分开。
+    let mut bdl_ok = true;
+    let mut bdl_report = alloc::string::String::new();
+    for i in 0..intel_hda::BDL_ENTRIES {
+        let off = intel_hda::bdl_entry_offset(i);
+        let mut raw = [0u8; intel_hda::BDL_ENTRY_BYTES];
+        for (k, b) in raw.iter_mut().enumerate() {
+            *b = unsafe { core::ptr::read_volatile((bdl_va as *const u8).add(off + k)) };
+        }
+        let got = intel_hda::BdlEntry::decode(&raw);
+        let want = entries[i];
+        let same = got == want;
+        if !same {
+            bdl_ok = false;
+        }
+        bdl_report.push_str(&alloc::format!(
+            "\n[intel-hda] A3:   bdl[{i}] want addr={:#x} len={} ioc={} | got addr={:#x} len={} ioc={} | {}",
+            want.addr, want.len, want.has_ioc(),
+            got.addr, got.len, got.has_ioc(),
+            if same { "OK" } else { "MISMATCH" }
+        ));
+    }
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: BDL readback (va={bdl_va:#x} phys={bdl_phys:#x}, {n} entries x {sz}B) ok={bdl_ok}{bdl_report}",
+            n = intel_hda::BDL_ENTRIES,
+            sz = intel_hda::BDL_ENTRY_BYTES
+        )
+        .as_bytes(),
+    );
+    if !bdl_ok {
+        logln(b"[intel-hda] A3: BDL readback MISMATCH - refusing to start DMA (descriptors are not what we encoded)");
+        return Err(Error::Io);
+    }
 
     // 4. **非阻塞**预填两块（有数据就用，没有就静音），随后起流。
     //
@@ -1235,10 +1344,13 @@ fn start_streaming_playback(
     let mut st = StreamState {
         db: intel_hda::DoubleBuffer::new(STREAM_CHUNK_BYTES),
         buf_va,
+        bdl_va,
         chunk_filled: [0; intel_hda::BDL_ENTRIES],
         fetched_total: 0,
         committed_total: 0,
         rotations: 0,
+        irq_hits: 0,
+        irq_timeouts: 0,
         first_lpib: 0,
         lpib_advanced: false,
     };
@@ -1302,10 +1414,13 @@ fn start_streaming_playback(
             logf(format_args!("[intel-hda] A3 verify chunk{i}: 0 bytes (silence)\n"));
         }
     }
-    logf(format_args!(
-        "[intel-hda] A3: prefilled {} bytes into 2 chunks ({} short; short chunks are silence-filled)\n",
-        st.fetched_total, prefill_short
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: prefilled {} bytes into 2 chunks ({} short; short chunks are silence-filled)",
+            st.fetched_total, prefill_short
+        )
+        .as_bytes(),
+    );
 
     // 5. codec 侧绑定流号 + 格式（格式已由 R1 能力门禁证实受支持）。
     let _ = codec_verb_ic(mmio, cad, conv, AC_VERB_SET_CHANNEL_STREAMID, STREAM_TAG << 4);
@@ -1314,9 +1429,12 @@ fn start_streaming_playback(
     let sconv = codec_verb_ic(mmio, cad, conv, AC_VERB_GET_CONV, 0).unwrap_or(0);
     let fmt_ok = sfmt as u32 == STREAM_FMT;
     let conv_ok = (sconv as u32) >> 4 == STREAM_TAG;
-    logf(format_args!(
-        "[intel-hda] A3: codec conv {conv} fmt=0x{sfmt:04x} (want {STREAM_FMT:#06x}, ok={fmt_ok}) conv=0x{sconv:04x} (tag ok={conv_ok})\n"
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: codec conv {conv} fmt=0x{sfmt:04x} (want {STREAM_FMT:#06x}, ok={fmt_ok}) conv=0x{sconv:04x} (tag ok={conv_ok})"
+        )
+        .as_bytes(),
+    );
     if !fmt_ok || !conv_ok {
         logln(b"[intel-hda] A3: codec did not accept stream binding - refusing to start DMA");
         return Err(Error::NotSupported);
@@ -1399,9 +1517,12 @@ fn start_streaming_playback(
         && rdcbl == (STREAM_CHUNK_BYTES * intel_hda::BDL_ENTRIES) as u32
         && rdlvi == (intel_hda::BDL_ENTRIES - 1) as u16
         && rdfmt == STREAM_FMT as u16;
-    logf(format_args!(
-        "[intel-hda] A3: SD rb BDLPL={rdbdlpl:#010x} CBL={rdcbl:#x} LVI={rdlvi} FMT={rdfmt:#06x} desc_ok={desc_ok}\n"
-    ));
+    logln(
+        alloc::format!(
+            "[intel-hda] A3: SD rb BDLPL={rdbdlpl:#010x} CBL={rdcbl:#x} LVI={rdlvi} FMT={rdfmt:#06x} desc_ok={desc_ok}"
+        )
+        .as_bytes(),
+    );
 
     // 8. 起流。**IOCE 与 RUN 同一写**：BCIS 使能必须随 RUN 生效，否则第一个
     // BDL 条目播完也不产生中断（本轮 stall 的根因）。

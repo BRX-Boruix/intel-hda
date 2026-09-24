@@ -518,6 +518,80 @@ impl DoubleBuffer {
 /// 计算 BDL 条目的字节偏移（16 字节/条：addr u64 @+0 | len u32 @+8 | flags u32 @+12）。
 pub const fn bdl_entry_offset(idx: usize) -> usize { idx * 16 }
 
+/// BDL 条目占用的字节数（HDA 规范 §3.6.2：BDL 条目固定 16 字节）。
+pub const BDL_ENTRY_BYTES: usize = 16;
+
+/// BDL 条目 `flags` 字段里的 **IOC（Interrupt On Completion）** 位。
+///
+/// **为何必须单点定义**：IOC 是"这一条播完是否产生 BCIS"的**唯一开关**。
+/// 它若没被正确写进描述符，流会照跑（LPIB 前进、DMA 搬运数据），但**一次
+/// 完成中断都不会产生**——驱动永远等不到 BCIS，ring 永不 commit，写者
+/// EAGAIN stall。这个故障**不报错、不置任何错误位**（DESE/FIFOE 都为 0），
+/// 只有 SD_STS 的 BCIS 恒为 0 这一个可观测特征。
+///
+/// QEMU 侧的判据（`hw/audio/intel-hda.c` 的 `intel_hda_xfer`）是
+/// `if (st->bpl[st->be].flags & 0x01) irq = true;`——即**只看这一位**。
+pub const BDL_FLAG_IOC: u32 = 1 << 0;
+
+/// 一个 BDL 条目在设备可见内存里的**精确字节布局**（16 字节，小端）。
+///
+/// **S15 单点定义**：此前这段布局散落在驱动的裸 `write_volatile` 循环里
+/// （三段 for + off+0/off+8/off+12），既无法在宿主上测试，也无法回读
+/// 校验——而"写进去了没有"恰恰是这个部件唯一的故障面。
+/// 现在布局只在这里定义一次，编码与解码共用它，于是：
+///   * 宿主单测可穷举字段边界（S23）；
+///   * 起流前可**逐条目回读比对**，不符即拒绝起流（S09 宁可报错）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BdlEntry {
+    /// 该条目指向的 DMA 缓冲**物理**地址（设备侧看到的是物理地址）。
+    pub addr: u64,
+    /// 该条目的字节长度。
+    pub len: u32,
+    /// 标志位。本驱动只用 `BDL_FLAG_IOC`。
+    pub flags: u32,
+}
+
+impl BdlEntry {
+    /// 构造一条带 IOC 的条目（本驱动唯一的用法）。
+    ///
+    /// 单列这个构造函数是为了让"IOC 到底有没有置"在调用点**一眼可见**，
+    /// 而不是埋在一个 `1u32.to_le_bytes()` 的循环里。
+    pub const fn with_ioc(addr: u64, len: u32) -> Self {
+        BdlEntry { addr, len, flags: BDL_FLAG_IOC }
+    }
+
+    /// 该条目是否置了 IOC（回读校验与单测共用）。
+    pub const fn has_ioc(&self) -> bool { self.flags & BDL_FLAG_IOC != 0 }
+
+    /// 编码为设备可见的 16 字节（小端，与规范 §3.6.2 一致）。
+    ///
+    /// **为何显式写小端而不是依赖宿主字节序**（S04）：这段字节会被**设备**
+    /// 按小端解释。在 x86 宿主上"直接用 to_ne_bytes"恰好也对，但那是巧合，
+    /// 不是契约。显式 `to_le_bytes` 让移植到任何宿主都不改一行。
+    pub const fn encode(&self) -> [u8; BDL_ENTRY_BYTES] {
+        let a = self.addr.to_le_bytes();
+        let l = self.len.to_le_bytes();
+        let f = self.flags.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            l[0], l[1], l[2], l[3],
+            f[0], f[1], f[2], f[3],
+        ]
+    }
+
+    /// 从设备可见的 16 字节解码（与 `encode` 严格互逆）。
+    ///
+    /// 存在的意义是**回读校验**：把写进 BDL 页的字节再读回来解码，与
+    /// 我们"以为写进去的"值比对。没有这个逆运算就只能靠人眼看 hex。
+    pub const fn decode(b: &[u8; BDL_ENTRY_BYTES]) -> Self {
+        BdlEntry {
+            addr: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            flags: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        }
+    }
+}
+
 // ---------- 批次六 R2：连接列表解码 ----------
 //
 // 连接列表是路由求解的输入。它有两个**经典踩坑点**，且两者都会让驱动
@@ -1338,6 +1412,69 @@ mod tests {
                 None => panic!("应推进"),
             }
         }
+    }
+
+    // ================= BDL 条目编码（S15 单点定义）=================
+
+    /// **本组测试存在的理由**：BCIS 从不产生的故障（DMA 在跑、LPIB 在动、
+    /// DESE/FIFOE 全为 0，但一次完成中断都没有）在实测中被观察到。QEMU 的
+    /// `intel_hda_xfer` 只在 `bpl[be].len == bp` 且 `bpl[be].flags & 0x01`
+    /// 时置 BCIS——即**完全依赖描述符里的 len 与 IOC 位被正确写进设备可见
+    /// 内存**。故这两个字段的编码必须是可穷举验证的纯逻辑，而不是埋在
+    /// 驱动里的裸指针写入。
+    #[test]
+    fn bdl_entry_encodes_fields_at_spec_offsets() {
+        // 取一个能让每个字节都互不相同的样本，避免"字段挪位了但碰巧相等"。
+        let e = BdlEntry { addr: 0x8877_6655_4433_2211, len: 0x4000, flags: 0x01 };
+        let b = e.encode();
+        // addr u64 小端 @+0..7：低字节在前。
+        assert_eq!(b[0], 0x11, "addr 最低字节必须落在 +0（小端）");
+        assert_eq!(b[7], 0x88, "addr 最高字节必须落在 +7");
+        // len u32 小端 @+8..11。
+        assert_eq!(b[8], 0x00);
+        assert_eq!(b[9], 0x40, "len=0x4000 的第二字节是 0x40");
+        assert_eq!(b[10], 0x00);
+        assert_eq!(b[11], 0x00);
+        // flags u32 小端 @+12..15，IOC 在最低字节的 bit0。
+        assert_eq!(b[12], 0x01, "IOC 必须落在 +12 的 bit0");
+        assert_eq!(b[13], 0x00);
+        assert_eq!(b[14], 0x00);
+        assert_eq!(b[15], 0x00);
+    }
+
+    /// 编解码必须严格互逆——回读校验的全部效力建立在这条上。
+    #[test]
+    fn bdl_entry_decode_is_exact_inverse_of_encode() {
+        let cases = [
+            BdlEntry { addr: 0, len: 0, flags: 0 },
+            BdlEntry::with_ioc(0x8f6000, 16384),
+            BdlEntry::with_ioc(0xffff_ffff_ffff_f000, 0xffff_ffff),
+            // 故意让 IOC 之外的位也置上，确认解码不丢位。
+            BdlEntry { addr: 0x1234, len: 16, flags: 0xffff_ffff },
+        ];
+        for e in cases {
+            assert_eq!(BdlEntry::decode(&e.encode()), e, "编解码必须互逆：{e:?}");
+        }
+    }
+
+    /// IOC 位必须可被独立观测——回读校验靠它判定"这一条会不会产生 BCIS"。
+    #[test]
+    fn bdl_entry_ioc_bit_is_independently_observable() {
+        assert!(BdlEntry::with_ioc(0x1000, 16384).has_ioc());
+        assert!(!BdlEntry { addr: 0x1000, len: 16384, flags: 0 }.has_ioc());
+        // flags 里除 bit0 之外的位置位**不算** IOC（防止用 != 0 误判）。
+        assert!(!BdlEntry { addr: 0, len: 0, flags: 0xfe }.has_ioc());
+        // IOC 常量本身必须就是 bit0：QEMU 判据是 `flags & 0x01`。
+        assert_eq!(BDL_FLAG_IOC, 0x01, "QEMU intel_hda_xfer 只认 flags & 0x01");
+    }
+
+    /// 两条描述符的字节区间**不得重叠**（重叠会让后写的字段覆盖先写的）。
+    #[test]
+    fn bdl_entries_do_not_overlap() {
+        let a = bdl_entry_offset(0);
+        let b = bdl_entry_offset(1);
+        assert_eq!(b - a, BDL_ENTRY_BYTES, "相邻条目必须恰好相距一个条目的大小");
+        assert_eq!(BDL_ENTRY_BYTES, 16, "BDL 条目固定 16 字节（规范 §3.6.2）");
     }
 
     #[test]
