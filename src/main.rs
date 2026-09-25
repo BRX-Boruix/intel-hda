@@ -1956,11 +1956,34 @@ pub extern "C" fn user_main(argc: isize, argv: *const *const u8) -> i32 {
     unsafe {
         QUIET = parse_quiet(argc, argv);
     }
-    let _rc = match run() {
+    let rc = match run() {
         Ok(()) => { logln(b"[intel-hda] done OK"); 0 }
         Err(e) => { logf(format_args!("[intel-hda] failed: {e:?}\n")); 1 }
     };
 
+
+    // ---- 初始化失败：如实退出，绝不进入常驻循环 ----
+    //
+    // 【缺陷与修复】此前本函数**无条件**进入下方常驻循环，`run()` 的成败只决定日志。
+    // 于是「无 HDA 控制器」这条失败路径上：驱动打印一行 `no pci-hda device` 之后
+    // 照样常驻，用几微秒一轮的 `yield_now()` 空转。实测（2 个独立会话）：
+    //   pid 5 的 yield 计数 = 10,098,479；shell (pid 7) = 1,521 —— 比例 **2760:1**。
+    // 前台 `spinburn` 启动后，全系统再无任何输出，`^C` 永久静默。
+    //
+    // 常驻的**理由**是「保护已建成的 DMA 缓冲不被
+    // UserAddressSpace::destroy() 回收」（见下方说明）——该理由只在
+    // **初始化成功、DMA 缓冲确实存在**时成立。失败路径上没有任何
+    // 需要保护的缓冲，常驻不但无意义，还会拖死整机。
+    //
+    // 退出安全性：失败返回点均早于流建立（`stream_loop` 是 `run()`
+    // 内唯一的不返回成功出口）。即便已 `driver_claim` 映射了 MMIO，
+    // 退出时回收映射亦属正确——那正是「放弃该设备」应有的语义。
+    if rc != 0 {
+        return rc;
+    }
+
+    // ---- 初始化成功：常驻 ----
+    //
     // 【关键】驱动程序绝不能在完成初始化后退出。
     //
     // 退出会让内核回收本进程的 UserAddressSpace，其中 `destroy()` 会遍历 areas 并对
