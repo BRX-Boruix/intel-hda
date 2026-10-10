@@ -100,6 +100,20 @@ pub const AC_VERB_GET_CONNECT_LIST: u32 = 0x0f02;
 pub const AC_PAR_PIN_CAP: u32 = 0x0c;
 pub const AC_PAR_AMP_OUT_CAP: u32 = 0x12;
 
+/// **MMIO 访问计数器**（第 9 项判别实验的直接证据）。
+///
+/// 为什么必须有它：把「空闲基线烧核」归因到「HDA 驱动轮询 MMIO」还是「QEMU 设备模型
+/// 代价」，唯一的直接证据是**驱动自己发起**的 MMIO 次数。同文件里的 `rotations` 计的是
+/// **BCIS 事件**（在 bcis 分支内累加），**不能**代表循环次数，故它无法排除「循环空转但
+/// 收不到 BCIS」这一形态。本计数器在 6 个访问器里各加一次，配合 `stream_loop` 的 30 秒
+/// 定时打印得到 `mmio/s`；与同一行的 `iters/s` 一比即可二选一。
+pub static MMIO_OPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn mmio_tick() {
+    MMIO_OPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 // MMIO 访问：窗口映射为不可缓存 device_memory，须 volatile。
 #[derive(Clone, Copy)]
 pub struct HdaMmio { base: *mut u8, len: u64 }
@@ -110,19 +124,22 @@ impl HdaMmio {
     fn addr(&self, off: u64) -> *mut u8 { unsafe { self.base.add(off as usize) } }
     pub fn read32(&self, off: u64) -> Option<u32> {
         if off + 4 > self.len { return None; }
+        mmio_tick();
         Some(unsafe { core::ptr::read_volatile(self.addr(off) as *const u32) })
     }
     pub fn read16(&self, off: u64) -> Option<u16> {
         if off + 2 > self.len { return None; }
+        mmio_tick();
         Some(unsafe { core::ptr::read_volatile(self.addr(off) as *const u16) })
     }
     pub fn read8(&self, off: u64) -> Option<u8> {
         if off + 1 > self.len { return None; }
+        mmio_tick();
         Some(unsafe { core::ptr::read_volatile(self.addr(off) as *const u8) })
     }
-    pub fn write32(&self, off: u64, v: u32) { unsafe { core::ptr::write_volatile(self.addr(off) as *mut u32, v) } }
-    pub fn write16(&self, off: u64, v: u16) { unsafe { core::ptr::write_volatile(self.addr(off) as *mut u16, v) } }
-    pub fn write8(&self, off: u64, v: u8) { unsafe { core::ptr::write_volatile(self.addr(off) as *mut u8, v) } }
+    pub fn write32(&self, off: u64, v: u32) { mmio_tick(); unsafe { core::ptr::write_volatile(self.addr(off) as *mut u32, v) } }
+    pub fn write16(&self, off: u64, v: u16) { mmio_tick(); unsafe { core::ptr::write_volatile(self.addr(off) as *mut u16, v) } }
+    pub fn write8(&self, off: u64, v: u8) { mmio_tick(); unsafe { core::ptr::write_volatile(self.addr(off) as *mut u8, v) } }
 }
 
 /// 详细诊断输出开关（bring-up 期默认开启，`--quiet` 关闭）。
@@ -958,7 +975,37 @@ fn stream_loop(uio_id: u64, mmio: &HdaMmio, sd_base: u64, mut st: StreamState) -
     // 进入循环前先观察一次，确保首行必打（`!0` 与任何真实指纹都不同，
     // 故必然判定为"变化"）。
     let _ = hb.observe(!0);
+    // **第 9 项判别实验：循环次数与 MMIO 次数的时间序列。**
+    //
+    // `iters` 计的是**循环次数**（`rotations` 计的是 BCIS 事件，两者不是一回事）。
+    // 每 30 秒打一行，使「iters/s 高」与「mmio/s 高」可以分别读出：
+    //   iters 高 ⇒ 驱动在空转（`driver_irq_wait` 立即返回）⇒ 修驱动；
+    //   iters 低而 mmio 高 ⇒ 设备模型代价 ⇒ 改 QEMU 侧或让无人播放时停流。
+    let mut iters: u64 = 0;
+    let mut next_mark: u64 = 1;
     loop {
+        iters += 1;
+        // **每跨过一个 10 的幂打一行**（不依赖时钟）。
+        //
+        // 为什么按次数而不按时间：① 本驱动被 init 以 `--quiet` 拉起，而 `logf` 整体
+        // 受 `QUIET` 门控——第一版用 `logf` 打点，**一条都没出来**，极易被误读成
+        // "循环没在跑"或"时钟不走"（我第一版注释里就误写了后者，已更正）；
+        // ② 按次数打点只需 7 行输出，却能把循环速率**定量夹住**：日志里看得到
+        // `iters=10^k` 就说明速率 ≥ 10^k / 观测窗秒数。
+        //
+        // **必须用 `logln`（无条件）而不是 `logf`**：这是结论/证据行，按本文件既有
+        // 约定（见 `logln` 的注释）不受 `--quiet` 影响。
+        if iters >= next_mark {
+            let s = alloc::format!(
+                "[intel-hda] stats: iters={iters} mmio={} irq_hits={} timeouts={} rotations={}\n",
+                MMIO_OPS.load(core::sync::atomic::Ordering::Relaxed),
+                st.irq_hits,
+                st.irq_timeouts,
+                st.rotations
+            );
+            logln(s.as_bytes());
+            next_mark = next_mark.saturating_mul(10);
+        }
         // 等待 BCIS。超时用作"心跳"：即使没有中断也定期复查状态。
         let got_irq = match driver_irq_wait(uio_id, 100_000_000) {
             Ok(b) => b,
