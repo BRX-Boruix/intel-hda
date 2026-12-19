@@ -1998,6 +1998,19 @@ fn parse_quiet(argc: isize, argv: *const *const u8) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(argc: isize, argv: *const *const u8) -> i32 {
+    // ---- J-TOKEN-C（ADR-043 决策 2 / ADR-044 落地第三件）：本进程 stdout 只进诊断通道 ----
+    //
+    // 本驱动是 init 在启动链里自动拉起的**守护**，它的 stdout 与用户的 shell 共用
+    // 同一个 sink ⇒ 周期心跳（LPIB/rotate/stats）会插进用户正在输入的命令行中间。
+    // 接上 `/devices/console-log`（dup2 到 fd 1/2）之后：**串口照收（诊断不断链），
+    // 屏幕不再被打断**。这正是 ADR-043 把「非 owner 输出如何处置」定为用户态策略的落地：
+    // 本系统选「转日志」，不选「丢弃」——丢弃等于丢证据（S09）。
+    //
+    // 失败**非致命**：接不上就继续跑（驱动功能不依赖 stdout），但必须如实报一行——
+    // 此时还没接上，这行会照常上屏，正是我们要的可见性。
+    if attach_diagnostic_stdout().is_err() {
+        logln(b"[intel-hda] WARN: attach_diagnostic_stdout failed; screen may stay noisy");
+    }
     // 详细取证默认开启；init 以 `--quiet` 拉起本驱动以避免淹没 shell。
     // SAFETY: 单线程用户态驱动，此处是 QUIET 的唯一写入点（run() 之后只读）。
     unsafe {
